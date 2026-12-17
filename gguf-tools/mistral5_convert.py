@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import array
 import base64
+import concurrent.futures
 import ctypes
 import glob
 import json
@@ -819,10 +820,10 @@ class StreamingGGUFWriter:
                 cur += written
                 since_sync += written
                 if since_sync >= (1 << 30) and hasattr(os, "posix_fadvise"):
-                    # Bound dirty/cached output pages (the converter may run under a
-                    # tight cgroup MemoryMax on a shared host).
+                    # Bound cached output pages (the converter may run under a tight
+                    # cgroup MemoryMax on a shared host). On Linux DONTNEED starts async
+                    # writeback and drops already-clean pages, without stalling reads.
                     fp.flush()
-                    os.fdatasync(fp.fileno())
                     os.posix_fadvise(fp.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
                     since_sync = 0
         return total_bytes
@@ -1077,20 +1078,30 @@ def convert_checkpoint(
                 # MXFP4 -> MXFP4: bit-exact repack. Other targets: exact ds4 MXFP4
                 # decode then re-quantization, row by row in C threads (bounded RAM).
                 batch_e = 32
-                for e0 in range(0, NE, batch_e):
-                    e1 = min(NE, e0 + batch_e)
+
+                def _read_batch(e0: int) -> bytes:
                     blocks = []
-                    for e in range(e0, e1):
+                    for e in range(e0, min(NE, e0 + batch_e)):
                         packed, dt, sh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight")
                         scales, sdt, ssh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight_scale")
                         if dt != "U8" or sdt != "U8" or sh != [_out, _in // 2] or ssh != [_out, _in // 32]:
                             fail(f"{_lp}.experts.{e}.{_wn}: unexpected native MXFP4 layout {dt}{sh} + {sdt}{ssh}")
                         blocks.append(ql.mxfp4_ocp_repack(packed, scales, _out, _in))
-                    joined = b"".join(blocks)
-                    del blocks
-                    payload = ql.encode_mxfp4_blocks_mt(joined, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
-                    fp.write(payload)
-                    written += len(payload)
+                    return b"".join(blocks)
+
+                # Read/repack batch k+1 (I/O, GIL released) while batch k is quantized and written.
+                starts = list(range(0, NE, batch_e))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    fut = pool.submit(_read_batch, starts[0])
+                    for i, e0 in enumerate(starts):
+                        joined = fut.result()
+                        if i + 1 < len(starts):
+                            fut = pool.submit(_read_batch, starts[i + 1])
+                        e1 = min(NE, e0 + batch_e)
+                        payload = ql.encode_mxfp4_blocks_mt(joined, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
+                        del joined
+                        fp.write(payload)
+                        written += len(payload)
                 print(f"  [{_idx + 1:2d}/{_tot}] {_gname} native-mxfp4 -> qtype {_qt} ({written / (1 << 20):.1f} MiB)", flush=True)
                 return written
             # Batch 16 experts per C multithreaded call for maximal throughput & tiny RAM (~100 MB)
