@@ -762,6 +762,274 @@ static size_t ds4q_quantize_q2_k(const float *src, void *dst, int64_t start,
     return (size_t)nrows * row_size;
 }
 
+/* ---- Q3_K (ggml block_q3_K: hmask[32] qs[64] scales[12] f16 d = 110 B / 256) ----
+ * Port of ggml make_q3_quants / make_qx_quants / quantize_row_q3_K_{ref,impl}.
+ * Default is the ggml reference path (what llama.cpp uses without imatrix).
+ * DS4Q_Q3K_MODE=w2 selects the weighted path with importance = x^2 (or the
+ * imatrix when one is provided). */
+static float ds4q_make_q3_quants(int n, int nmax, const float *x, int8_t *L, bool do_rmse) {
+    float max = 0, amax = 0;
+    for (int i = 0; i < n; i++) {
+        const float ax = fabsf(x[i]);
+        if (ax > amax) { amax = ax; max = x[i]; }
+    }
+    if (amax < DS4Q_GROUP_MAX_EPS) {
+        for (int i = 0; i < n; i++) L[i] = 0;
+        return 0.0f;
+    }
+    const float iscale = -nmax / max;
+    if (do_rmse) {
+        float sumlx = 0, suml2 = 0;
+        for (int i = 0; i < n; i++) {
+            int l = ds4q_nearest_int(iscale * x[i]);
+            l = DS4Q_MAX(-nmax, DS4Q_MIN(nmax - 1, l));
+            L[i] = (int8_t)l;
+            const float w = x[i] * x[i];
+            sumlx += w * x[i] * l;
+            suml2 += w * l * l;
+        }
+        for (int itry = 0; itry < 5; itry++) {
+            int n_changed = 0;
+            for (int i = 0; i < n; i++) {
+                const float w = x[i] * x[i];
+                float slx = sumlx - w * x[i] * L[i];
+                if (slx > 0) {
+                    float sl2 = suml2 - w * L[i] * L[i];
+                    int new_l = ds4q_nearest_int(x[i] * sl2 / slx);
+                    new_l = DS4Q_MAX(-nmax, DS4Q_MIN(nmax - 1, new_l));
+                    if (new_l != L[i]) {
+                        slx += w * x[i] * new_l;
+                        sl2 += w * new_l * new_l;
+                        if (sl2 > 0 && slx * slx * suml2 > sumlx * sumlx * sl2) {
+                            L[i] = (int8_t)new_l;
+                            sumlx = slx;
+                            suml2 = sl2;
+                            n_changed++;
+                        }
+                    }
+                }
+            }
+            if (!n_changed) break;
+        }
+        for (int i = 0; i < n; i++) L[i] += nmax;
+        return sumlx / suml2;
+    }
+    for (int i = 0; i < n; i++) {
+        int l = ds4q_nearest_int(iscale * x[i]);
+        l = DS4Q_MAX(-nmax, DS4Q_MIN(nmax - 1, l));
+        L[i] = (int8_t)(l + nmax);
+    }
+    return 1 / iscale;
+}
+
+static float ds4q_make_qx_quants(int n, int nmax, const float *x, int8_t *L, const float *qw) {
+    float max = 0, amax = 0;
+    for (int i = 0; i < n; i++) {
+        const float ax = fabsf(x[i]);
+        if (ax > amax) { amax = ax; max = x[i]; }
+    }
+    if (amax < DS4Q_GROUP_MAX_EPS) {
+        for (int i = 0; i < n; i++) L[i] = 0;
+        return 0.0f;
+    }
+    float iscale = -nmax / max;
+    float sumlx = 0, suml2 = 0;
+    for (int i = 0; i < n; i++) {
+        int l = ds4q_nearest_int(iscale * x[i]);
+        l = DS4Q_MAX(-nmax, DS4Q_MIN(nmax - 1, l));
+        L[i] = (int8_t)(l + nmax);
+        const float w = qw ? qw[i] : x[i] * x[i];
+        sumlx += w * x[i] * l;
+        suml2 += w * l * l;
+    }
+    float scale = suml2 ? sumlx / suml2 : 0.0f;
+    float best = scale * sumlx;
+    for (int is = -9; is <= 9; is++) {
+        if (is == 0) continue;
+        iscale = -(nmax + 0.1f * is) / max;
+        sumlx = suml2 = 0;
+        for (int i = 0; i < n; i++) {
+            int l = ds4q_nearest_int(iscale * x[i]);
+            l = DS4Q_MAX(-nmax, DS4Q_MIN(nmax - 1, l));
+            const float w = qw ? qw[i] : x[i] * x[i];
+            sumlx += w * x[i] * l;
+            suml2 += w * l * l;
+        }
+        if (suml2 > 0 && sumlx * sumlx > best * suml2) {
+            for (int i = 0; i < n; i++) {
+                int l = ds4q_nearest_int(iscale * x[i]);
+                L[i] = (int8_t)(nmax + DS4Q_MAX(-nmax, DS4Q_MIN(nmax - 1, l)));
+            }
+            scale = sumlx / suml2;
+            best = scale * sumlx;
+        }
+    }
+    return scale;
+}
+
+static void ds4q_q3_k_finish_block(const float *x, uint8_t *y, int8_t *L) {
+    enum { hmask_off = 0, qs_off = 32, scales_off = 96, d_off = 108 };
+    uint8_t *sc_out = y + scales_off;
+    uint16_t hd;
+    memcpy(&hd, y + d_off, sizeof(hd));
+    const float d_all = ds4q_f16_to_f32(hd);
+    for (int j = 0; j < QK_K / 16; j++) {
+        int sc = j < 8 ? (sc_out[j] & 0xF) : (sc_out[j - 8] >> 4);
+        sc = (sc | (((sc_out[8 + j % 4] >> (2 * (j / 4))) & 3) << 4)) - 32;
+        const float d = d_all * sc;
+        if (!d) continue;
+        for (int ii = 0; ii < 16; ii++) {
+            int l = ds4q_nearest_int(x[16 * j + ii] / d);
+            l = DS4Q_MAX(-4, DS4Q_MIN(3, l));
+            L[16 * j + ii] = (int8_t)(l + 4);
+        }
+    }
+    uint8_t *hmask = y + hmask_off;
+    memset(hmask, 0, QK_K / 8);
+    int m = 0;
+    uint8_t hm = 1;
+    for (int j = 0; j < QK_K; j++) {
+        if (L[j] > 3) {
+            hmask[m] |= hm;
+            L[j] -= 4;
+        }
+        if (++m == QK_K / 8) { m = 0; hm <<= 1; }
+    }
+    uint8_t *qs = y + qs_off;
+    for (int j = 0; j < QK_K; j += 128) {
+        for (int l = 0; l < 32; l++) {
+            qs[j / 4 + l] = (uint8_t)(L[j + l] | (L[j + l + 32] << 2) |
+                                      (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+        }
+    }
+}
+
+static void ds4q_q3_k_pack_scale(uint8_t *sc_out, int j, int l) {
+    if (j < 8) sc_out[j] = (uint8_t)(l & 0xF);
+    else sc_out[j - 8] |= (uint8_t)((l & 0xF) << 4);
+    l >>= 4;
+    sc_out[j % 4 + 8] |= (uint8_t)(l << (2 * (j / 4)));
+}
+
+static void ds4q_write_q3_k_block_ref(const float *x, uint8_t *y) {
+    int8_t L[QK_K];
+    float scales[QK_K / 16];
+    float max_scale = 0, amax = 0;
+    for (int j = 0; j < QK_K / 16; j++) {
+        scales[j] = ds4q_make_q3_quants(16, 4, x + 16 * j, L + 16 * j, true);
+        const float scale = fabsf(scales[j]);
+        if (scale > amax) { amax = scale; max_scale = scales[j]; }
+    }
+    uint8_t *sc_out = y + 96;
+    memset(sc_out, 0, 12);
+    uint16_t hd;
+    if (max_scale) {
+        const float iscale = -32.f / max_scale;
+        for (int j = 0; j < QK_K / 16; j++) {
+            int l = ds4q_nearest_int(iscale * scales[j]);
+            l = DS4Q_MAX(-32, DS4Q_MIN(31, l)) + 32;
+            ds4q_q3_k_pack_scale(sc_out, j, l);
+        }
+        hd = ds4q_f32_to_f16(1 / iscale);
+    } else {
+        hd = ds4q_f32_to_f16(0.0f);
+    }
+    memcpy(y + 108, &hd, sizeof(hd));
+    ds4q_q3_k_finish_block(x, y, L);
+}
+
+static void ds4q_write_q3_k_block_weighted(const float *x, uint8_t *y, const float *quant_weights) {
+    int8_t L[QK_K];
+    float scales[QK_K / 16];
+    float weight[16];
+    float sw[QK_K / 16];
+    int8_t Ls[QK_K / 16];
+    float sumx2 = 0;
+    for (int j = 0; j < QK_K; j++) sumx2 += x[j] * x[j];
+    const float sigma2 = 2 * sumx2 / QK_K;
+    for (int j = 0; j < QK_K / 16; j++) {
+        if (quant_weights) {
+            const float *qw = quant_weights + 16 * j;
+            for (int l = 0; l < 16; l++) weight[l] = qw[l] * sqrtf(sigma2 + x[16 * j + l] * x[16 * j + l]);
+        } else {
+            for (int l = 0; l < 16; l++) weight[l] = x[16 * j + l] * x[16 * j + l];
+        }
+        float sumw = 0;
+        for (int l = 0; l < 16; l++) sumw += weight[l];
+        sw[j] = sumw;
+        scales[j] = ds4q_make_qx_quants(16, 4, x + 16 * j, L + 16 * j, weight);
+    }
+    uint8_t *sc_out = y + 96;
+    memset(sc_out, 0, 12);
+    const float d_block = ds4q_make_qx_quants(QK_K / 16, 32, scales, Ls, sw);
+    for (int j = 0; j < QK_K / 16; j++) ds4q_q3_k_pack_scale(sc_out, j, Ls[j]);
+    const uint16_t hd = ds4q_f32_to_f16(d_block);
+    memcpy(y + 108, &hd, sizeof(hd));
+    ds4q_q3_k_finish_block(x, y, L);
+}
+
+static int ds4q_q3k_weighted_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *s = getenv("DS4Q_Q3K_MODE");
+        mode = (s && !strcmp(s, "w2")) ? 1 : 0;
+    }
+    return mode;
+}
+
+static size_t ds4q_quantize_q3_k(const float *src, void *dst, int64_t start,
+                                 int64_t nrows, int64_t ncols, const float *quant_weights) {
+    const size_t row_size = ds4q_row_size(DS4Q_TYPE_Q3_K, ncols);
+    const int64_t start_row = start / ncols;
+    uint8_t *out = (uint8_t *)dst + (size_t)start_row * row_size;
+    const int64_t blocks_per_row = ncols / QK_K;
+    const bool weighted = quant_weights || ds4q_q3k_weighted_mode();
+    for (int64_t row = 0; row < nrows; row++) {
+        const float *xrow = src + start + (size_t)row * (size_t)ncols;
+        for (int64_t b = 0; b < blocks_per_row; b++) {
+            uint8_t *block = out + (size_t)row * row_size + (size_t)b * 110;
+            const float *x = xrow + (size_t)b * QK_K;
+            if (weighted) {
+                ds4q_write_q3_k_block_weighted(x, block, quant_weights ? quant_weights + (size_t)b * QK_K : NULL);
+            } else {
+                ds4q_write_q3_k_block_ref(x, block);
+            }
+        }
+    }
+    return (size_t)nrows * row_size;
+}
+
+void ds4q_dequantize_q3_k_row(const uint8_t *src, float *dst, int64_t ncols) {
+    for (int64_t b = 0; b < ncols / QK_K; b++) {
+        const uint8_t *blk = src + (size_t)b * 110;
+        const uint8_t *hm = blk, *q = blk + 32, *sc = blk + 96;
+        uint16_t hd;
+        memcpy(&hd, blk + 108, sizeof(hd));
+        const float d_all = ds4q_f16_to_f32(hd);
+        float *y = dst + b * QK_K;
+        int is = 0;
+        uint8_t m = 1;
+        for (int n = 0; n < QK_K; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                for (int half = 0; half < 2; half++) {
+                    int s6 = is < 8 ? (sc[is] & 0xF) : (sc[is - 8] >> 4);
+                    s6 |= ((sc[8 + is % 4] >> (2 * (is / 4))) & 3) << 4;
+                    const float dl = d_all * (s6 - 32);
+                    is++;
+                    for (int l = 0; l < 16; l++) {
+                        const int ll = half * 16 + l;
+                        *y++ = dl * ((int8_t)((q[ll] >> shift) & 3) - ((hm[ll] & m) ? 0 : 4));
+                    }
+                }
+                shift += 2;
+                m <<= 1;
+            }
+            q += 32;
+        }
+    }
+}
+
 typedef struct {
     uint64_t *grid;
     int *map;
@@ -1281,6 +1549,9 @@ size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
     }
     if (type == DS4Q_TYPE_Q4_K) {
         return ds4q_quantize_q4_k(src, dst, start, nrows, ncols, imatrix);
+    }
+    if (type == DS4Q_TYPE_Q3_K) {
+        return ds4q_quantize_q3_k(src, dst, start, nrows, ncols, imatrix);
     }
     if (type == DS4Q_TYPE_IQ2_XXS) {
         return ds4q_quantize_iq2_xxs(src, dst, start, nrows, ncols, imatrix);

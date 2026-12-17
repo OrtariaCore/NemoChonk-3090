@@ -42,6 +42,7 @@ QTYPE_F32 = 0
 QTYPE_F16 = 1
 QTYPE_Q8_0 = 8
 QTYPE_Q2_K = 10
+QTYPE_Q3_K = 11
 QTYPE_Q4_K = 12
 QTYPE_IQ2_XXS = 16
 QTYPE_BF16 = 30
@@ -55,6 +56,7 @@ QTYPE_BY_NAME = {
     "mxfp4": QTYPE_MXFP4,
     "q4_k": QTYPE_Q4_K,
     "q2_k": QTYPE_Q2_K,
+    "q3_k": QTYPE_Q3_K,
     "iq2_xxs": QTYPE_IQ2_XXS,
 }
 
@@ -66,6 +68,7 @@ QTYPE_LAYOUT = {
     QTYPE_MXFP4: (32, 17),
     QTYPE_Q4_K: (256, 144),
     QTYPE_Q2_K: (256, 84),
+    QTYPE_Q3_K: (256, 110),
     QTYPE_IQ2_XXS: (256, 66),
 }
 

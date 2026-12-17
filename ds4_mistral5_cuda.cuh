@@ -874,6 +874,9 @@ static int dispatch_quant(uint32_t type, LaunchFn fn) {
     case 2:  fn.template operator()<2>();  return 1;
     case 8:  fn.template operator()<8>();  return 1;
     case 10: fn.template operator()<10>(); return 1;
+#ifndef __HIP_PLATFORM_AMD__
+    case 11: fn.template operator()<11>(); return 1;
+#endif
     case 12: fn.template operator()<12>(); return 1;
     case 16: fn.template operator()<16>(); return 1;
     case 30: fn.template operator()<30>(); return 1;
@@ -1144,18 +1147,33 @@ extern "C" int ds4_gpu_m5_moe_router_tensor(
     return m5_gpu::ok_launch("Mistral 5 moe_router");
 }
 
+/* Routed-expert MMQ/MMVQ entries per weight type: MXFP4 (39) and Q3_K (11). */
+typedef int (*m5_mmq_moe_fn)(const void *, const float *, const int32_t *, float *,
+                             int, int, int, int, int, cudaStream_t);
+typedef int (*m5_mmq_down_sum_fn)(const void *, const float *, const int32_t *, const float *, float *,
+                                  int, int, int, int, int, cudaStream_t);
+static bool m5_mmq_entries(uint32_t type, m5_mmq_moe_fn *vec, m5_mmq_moe_fn *mmq, m5_mmq_down_sum_fn *down_sum) {
+    switch (type) {
+    case 39u: *vec = ds4_mmq_mxfp4_moe_vec; *mmq = ds4_mmq_mxfp4_moe; *down_sum = ds4_mmq_mxfp4_moe_down_sum_vec; return true;
+    case 11u: *vec = ds4_mmq_q3_K_moe_vec; *mmq = ds4_mmq_q3_K_moe; *down_sum = ds4_mmq_q3_K_moe_down_sum_vec; return true;
+    default: return false;
+    }
+}
+
 static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, uint32_t type = 39u) {
+    m5_mmq_moe_fn vec_fn, mmq_fn; m5_mmq_down_sum_fn ds_fn;
+    if (!m5_mmq_entries(type, &vec_fn, &mmq_fn, &ds_fn)) return 0;
     if ((latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     int rc = -1;
     if (n_tokens <= 8u) {
-        rc = ds4_mmq_mxfp4_moe_vec(W, latent, ids, h_out,
+        rc = vec_fn(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     } else if (g_network_tp_rank < 0) {
-        rc = ds4_mmq_mxfp4_moe(W, latent, ids, h_out,
+        rc = mmq_fn(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     }
     if (rc != 0) return 0;
@@ -1167,27 +1185,29 @@ static int m5_try_mxfp4_mmq_up(
 static int m5_try_mxfp4_mmq_down(
         float *out, const float *h_in, const int32_t *ids, const float *top_w, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
-        uint32_t ff_exp, uint32_t latent_dim) {
+        uint32_t ff_exp, uint32_t latent_dim, uint32_t type = 39u) {
+    m5_mmq_moe_fn vec_fn, mmq_fn; m5_mmq_down_sum_fn ds_fn;
+    if (!m5_mmq_entries(type, &vec_fn, &mmq_fn, &ds_fn)) return 0;
     if ((ff_exp % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);
     float *scratch = m5_gpu::mmq_down_scratch(need, stream);
     if (n_tokens <= 8u) {
         /* Parallel across all n_tokens*top_k expert slots (~6x faster than serial qwarp32)! */
-        if (scratch && ds4_mmq_mxfp4_moe_vec(W, h_in, ids, scratch,
+        if (scratch && vec_fn(W, h_in, ids, scratch,
                 (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1, stream) == 0) {
             m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, stream>>>(
                 out, scratch, ids, top_w, n_tokens, top_k, latent_dim);
             return m5_gpu::ok_launch("Mistral 5 moe_down_mmq_vec_sum") ? 1 : -1;
         }
-        if (ds4_mmq_mxfp4_moe_down_sum_vec(W, h_in, ids, top_w, out,
+        if (ds_fn(W, h_in, ids, top_w, out,
                 (int)latent_dim, (int)ff_exp, (int)n_tokens, (int)n_experts, (int)top_k, stream) == 0) {
             return 1;
         }
         return 0;
     }
     if (g_network_tp_rank < 0) {
-        if (scratch && ds4_mmq_mxfp4_moe(W, h_in, ids, scratch,
+        if (scratch && mmq_fn(W, h_in, ids, scratch,
                 (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1, stream) == 0) {
             m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, stream>>>(
                 out, scratch, ids, top_w, n_tokens, top_k, latent_dim);
@@ -1207,9 +1227,10 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
     const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_up_offset, (uint64_t)n_experts * exp_stride);
     if (!W) return 0;
-    if (weight_type == 39u) {
+    if (weight_type == 39u || weight_type == 11u) {
         const int mmq_rc = m5_try_mxfp4_mmq_up((float *)h_out->ptr, (const float *)latent->ptr,
-                (const int32_t *)top_idx->ptr, W, n_tokens, n_experts, top_k, latent_dim, ff_exp, clamp_scale);
+                (const int32_t *)top_idx->ptr, W, n_tokens, n_experts, top_k, latent_dim, ff_exp, clamp_scale,
+                weight_type);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
@@ -1235,9 +1256,10 @@ extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(
     if (!row_stride || !n_tokens || !n_slots || !top_k || !ff_exp) return 0;
     const uint64_t exp_stride = (uint64_t)ff_exp * row_stride;
     if (!m5_gpu::has_bytes(w_up_pool, (uint64_t)n_slots * exp_stride)) return 0;
-    if (weight_type == 39u) {
+    if (weight_type == 39u || weight_type == 11u) {
         const int mmq_rc = m5_try_mxfp4_mmq_up((float *)h_out->ptr, (const float *)latent->ptr,
-                (const int32_t *)slot_idx->ptr, w_up_pool->ptr, n_tokens, n_slots, top_k, latent_dim, ff_exp, clamp_scale);
+                (const int32_t *)slot_idx->ptr, w_up_pool->ptr, n_tokens, n_slots, top_k, latent_dim, ff_exp, clamp_scale,
+                weight_type);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
@@ -1267,10 +1289,10 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_tensor(
     const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
     const char *W = m5_gpu::weight_ptr(model_map, model_size, w_dn_offset, (uint64_t)n_experts * exp_stride);
     if (!W) return 0;
-    if (weight_type == 39u) {
+    if (weight_type == 39u || weight_type == 11u) {
         const int mmq_rc = m5_try_mxfp4_mmq_down((float *)out->ptr, (const float *)h_in->ptr,
                 (const int32_t *)top_idx->ptr, (const float *)top_w->ptr, W,
-                n_tokens, n_experts, top_k, ff_exp, latent_dim);
+                n_tokens, n_experts, top_k, ff_exp, latent_dim, weight_type);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {
@@ -1298,10 +1320,10 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
     if (!row_stride || !n_tokens || !n_slots || !top_k || !latent_dim) return 0;
     const uint64_t exp_stride = (uint64_t)latent_dim * row_stride;
     if (!m5_gpu::has_bytes(w_dn_pool, (uint64_t)n_slots * exp_stride)) return 0;
-    if (weight_type == 39u) {
+    if (weight_type == 39u || weight_type == 11u) {
         const int mmq_rc = m5_try_mxfp4_mmq_down((float *)out->ptr, (const float *)h_in->ptr,
                 (const int32_t *)slot_idx->ptr, (const float *)top_w->ptr, w_dn_pool->ptr,
-                n_tokens, n_slots, top_k, ff_exp, latent_dim);
+                n_tokens, n_slots, top_k, ff_exp, latent_dim, weight_type);
         if (mmq_rc != 0) return mmq_rc > 0 ? 1 : 0;
     }
     if (weight_type == 39u && (ff_exp & 31u) == 0u) {

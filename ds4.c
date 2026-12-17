@@ -2679,6 +2679,7 @@ enum {
     DS4_TENSOR_Q4_1     = 3,
     DS4_TENSOR_Q8_0     = 8,
     DS4_TENSOR_Q2_K     = 10,
+    DS4_TENSOR_Q3_K     = 11,
     DS4_TENSOR_Q4_K     = 12,
     DS4_TENSOR_Q5_K     = 13,
     DS4_TENSOR_Q6_K     = 14,
@@ -5524,6 +5525,8 @@ static bool tensor_is_routed_expert_type(uint32_t type) {
     return type == DS4_TENSOR_Q8_0 ||
            type == DS4_TENSOR_IQ2_XXS ||
            type == DS4_TENSOR_Q2_K ||
+           /* Q3_K routed experts are only wired for Mistral 5 (CUDA MMQ/MMVQ). */
+           (type == DS4_TENSOR_Q3_K && ds4_model_is_mistral5()) ||
            type == DS4_TENSOR_Q4_K ||
            type == DS4_TENSOR_Q5_K ||
            type == DS4_TENSOR_Q6_K ||
@@ -5538,6 +5541,7 @@ static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     case DS4_TENSOR_Q8_0:    return 34;
     case DS4_TENSOR_IQ2_XXS: return sizeof(block_iq2_xxs);
     case DS4_TENSOR_Q2_K:    return sizeof(block_q2_K);
+    case DS4_TENSOR_Q3_K:    return 110; /* ggml block_q3_K */
     case DS4_TENSOR_Q4_K:    return sizeof(block_q4_K);
     case DS4_TENSOR_Q5_K:    return sizeof(block_q5_K);
     case DS4_TENSOR_Q6_K:    return sizeof(block_q6_K);
@@ -6219,7 +6223,7 @@ static bool tensor_type_is_m5_matrix(uint32_t type) {
     return type == DS4_TENSOR_F32 || type == DS4_TENSOR_F16 || type == DS4_TENSOR_BF16 ||
            type == DS4_TENSOR_Q8_0 || type == DS4_TENSOR_Q4_0 || type == DS4_TENSOR_Q4_1 ||
            type == DS4_TENSOR_Q4_K || type == DS4_TENSOR_MXFP4 || type == DS4_TENSOR_Q2_K ||
-           type == DS4_TENSOR_IQ2_XXS;
+           type == DS4_TENSOR_Q3_K || type == DS4_TENSOR_IQ2_XXS;
 }
 
 static void tensor_expect_m5_matrix(const ds4_tensor *t, uint32_t ndim, uint64_t d0, uint64_t d1, uint64_t d2) {

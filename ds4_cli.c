@@ -936,12 +936,42 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
     int room = ds4_session_ctx(session) - ds4_session_pos(session);
     if (room <= 1) max_tokens = 0;
     else if (max_tokens > room - 1) max_tokens = room - 1;
+    /* DS4_LOGPROBS_FORCE=FILE: teacher-force a reference continuation (one
+     * token id per line, e.g. the "selected" ids of another model's dump) so
+     * two quantizations can be compared position by position (top-1 / KLD). */
+    int *forced = NULL, n_forced = 0;
+    const char *force_path = getenv("DS4_LOGPROBS_FORCE");
+    if (force_path && force_path[0]) {
+        FILE *ff = fopen(force_path, "rb");
+        if (!ff) {
+            fprintf(stderr, "ds4: cannot open DS4_LOGPROBS_FORCE=%s\n", force_path);
+        } else {
+            int cap = 0, v;
+            while (fscanf(ff, "%d", &v) == 1) {
+                if (n_forced == cap) {
+                    cap = cap ? cap * 2 : 256;
+                    int *nf = realloc(forced, (size_t)cap * sizeof(*forced));
+                    if (!nf) break;
+                    forced = nf;
+                }
+                forced[n_forced++] = v;
+            }
+            fclose(ff);
+            if (max_tokens > n_forced) max_tokens = n_forced;
+            fprintf(stderr, "ds4: logprob dump teacher-forced on %d tokens\n", n_forced);
+        }
+    }
     for (; generated < max_tokens; generated++) {
         int n = ds4_session_top_logprobs(session, scores, k);
         int token = ds4_session_argmax(session);
         if (generated) fputs(",\n", fp);
         fprintf(fp, "    {\"step\":%d,\"selected\":", generated);
         json_write_token(fp, engine, token);
+        if (forced) {
+            fputs(",\"forced\":", fp);
+            json_write_token(fp, engine, forced[generated]);
+            token = forced[generated];
+        }
         fputs(",\"top_logprobs\":[", fp);
         for (int i = 0; i < n && scores[i].id >= 0; i++) {
             if (i) fputc(',', fp);
@@ -954,12 +984,15 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
         if (ds4_token_is_stop(engine, token)) break;
         if (eval_generated(session, cfg, token, generated + 1, err, sizeof(err)) != 0) {
             fprintf(stderr, "ds4: decode failed while dumping logprobs: %s\n", err);
+            free(forced);
             free(scores);
             fclose(fp);
             ds4_session_free(session);
             return 1;
         }
     }
+    free(forced);
+    free(forced);
     fputs("\n  ]\n}\n", fp);
     if (fclose(fp) != 0) {
         fprintf(stderr, "ds4: failed to close --dump-logprobs file: %s\n", cfg->gen.dump_logprobs_path);

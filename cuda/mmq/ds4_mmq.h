@@ -708,6 +708,17 @@ int ds4_mmq_mxfp4_moe_down_sum6_vec(
     int             n_expert_used,
     cudaStream_t    stream);
 
+// Q3_K routed-expert entries (Mistral 5 3-bit experts). Same contracts as the
+// Q4_K / MXFP4 entries above; backed by the vendored ggml Q3_K vec_dot / mmq.
+int ds4_mmq_q3_K_moe(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,
+                     int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
+int ds4_mmq_q3_K_moe_vec(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,
+                         int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
+int ds4_mmq_q3_K_moe_down_sum_vec(const void *W, const float *X_f32, const int32_t *ids,
+                                  const float *weights, float *out_f32,
+                                  int M, int K, int n_tokens, int n_experts, int n_expert_used,
+                                  cudaStream_t stream);
+
 /* Generalized routed-expert down + weighted sum across n_expert_used slots
  * (weights may be NULL for unweighted sum). Supports arbitrary n_expert_used
  * with specialized fast paths for top_k=4, 6, 8 and high-occupancy small tiles

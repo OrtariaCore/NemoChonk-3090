@@ -1687,3 +1687,18 @@ qwen4-rocm-qa-build:
 		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)" \
 		NVCC="$(HIPCC)" NVCCFLAGS="$(ROCM_CFLAGS)" CUDA_LDLIBS="$(ROCM_LDLIBS)"
+
+# Mistral 5 Q3_K routed experts: CUDA kernels vs gguf-tools/quants.c reference.
+tests/test_cuda_m5_q3k.o: tests/test_cuda_m5_q3k.cu ds4_gpu.h gguf-tools/quants.h
+	$(NVCC) $(NVCCFLAGS) -std=c++17 -I. -c -o $@ $<
+
+tests/quants_q3k.o: gguf-tools/quants.c gguf-tools/quants.h
+	$(CC) -O2 -std=c11 -D_GNU_SOURCE -c -o $@ $<
+
+tests/test_cuda_m5_q3k: tests/test_cuda_m5_q3k.o tests/quants_q3k.o ds4_cuda.o ds4_image.o $(MMQ_OBJS)
+	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
+
+.PHONY: test-cuda-m5-q3k
+test-cuda-m5-q3k: tests/test_cuda_m5_q3k
+	DS4_CUDA_MMQ=0 ./tests/test_cuda_m5_q3k
+	./tests/test_cuda_m5_q3k

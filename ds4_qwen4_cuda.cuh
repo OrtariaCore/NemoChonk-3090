@@ -316,6 +316,7 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     case 8: return n % 32 ? 0 : n / 32 * 34;
     case 39: return n % 32 ? 0 : n / 32 * 17;
     case 10: return n % 256 ? 0 : n / 256 * 84;
+    case 11: return n % 256 ? 0 : n / 256 * 110;
     case 12: return n % 256 ? 0 : n / 256 * 144;
     case 16: return n % 256 ? 0 : n / 256 * 66;
     default: return 0;
@@ -383,6 +384,18 @@ __device__ __forceinline__ float value(const char *row, unsigned i,
         const unsigned j = i % 256, sc = b->scales[j / 16];
         const unsigned q = (b->qs[j / 128 * 32 + j % 32] >> (2 * (j % 128 / 32))) & 3;
         return dev_f16_to_f32(b->d) * (sc & 15) * q - dev_f16_to_f32(b->dmin) * (sc >> 4);
+    }
+    if (TYPE == 11) {
+        /* Q3_K (110 B / 256): hmask[32] qs[64] scales[12] f16 d, ggml layout. */
+        const uint8_t *b = (const uint8_t *)row + (i / 256) * 110;
+        const unsigned j = i % 256, n = j / 128, sh = (j % 128) / 32, l = j % 32;
+        const unsigned is = n * 8 + sh * 2 + l / 16;
+        const uint8_t *sc = b + 96;
+        const unsigned lo = is < 8 ? (sc[is] & 15u) : (sc[is - 8] >> 4);
+        const unsigned hi = (sc[8 + (is & 3u)] >> (2u * (is / 4u))) & 3u;
+        const int q = (int)((b[32 + n * 32 + l] >> (2u * sh)) & 3u) -
+                      ((b[l] >> (n * 4u + sh)) & 1u ? 0 : 4);
+        return __half2float(*(const __half *)(b + 108)) * (float)((int)(lo | (hi << 4)) - 32) * (float)q;
     }
     if (TYPE == 12) {
         const cuda_block_q4_K *b = (const cuda_block_q4_K *)row + i / 256;

@@ -76,6 +76,7 @@ size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, vo
 size_t ds4q_mxfp4_ocp_repack(const uint8_t *packed, const uint8_t *scales, void *dst,
                              int64_t nrows, int64_t ncols);
 void ds4q_dequantize_mxfp4_row(const void *src, float *dst, int64_t ncols);
+void ds4q_dequantize_q3_k_row(const uint8_t *src, float *dst, int64_t ncols);
 
 float ds4q_f16_to_f32(uint16_t bits);
 float ds4q_bf16_to_f32(uint16_t bits);
