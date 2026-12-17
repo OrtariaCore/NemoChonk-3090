@@ -1205,6 +1205,58 @@ static size_t ds4q_quantize_mxfp4(const float *src, void *dst, int64_t start,
     return (size_t)nrows * row_bytes;
 }
 
+/* ---- Native MXFP4 checkpoints (OCP / compressed-tensors packing) ----
+ * Source layout (Mistral 5 "PackMxfp4RoutedExperts", gpt-oss style):
+ *   packed [nrows, ncols/2] u8: byte j of a row holds element 2j in the low
+ *   nibble and element 2j+1 in the high nibble (E2M1 codes);
+ *   scales [nrows, ncols/32] u8: E8M0 exponent, value = 2^(e-127).
+ * ds4/GGML block_mxfp4 (17 bytes): e (same E8M0 byte) + qs[16] where qs[j]
+ * low nibble = element j and high nibble = element j+16.
+ * The repack only moves nibbles: it is bit-exact (no dequantization). */
+size_t ds4q_mxfp4_ocp_repack(const uint8_t *packed, const uint8_t *scales, void *dst,
+                             int64_t nrows, int64_t ncols) {
+    if (ncols % 32 != 0) return 0;
+    const int64_t nb = ncols / 32;
+    uint8_t *o = (uint8_t *)dst;
+    for (int64_t r = 0; r < nrows; r++) {
+        const uint8_t *pr = packed + (size_t)r * (size_t)(ncols / 2);
+        const uint8_t *sr = scales + (size_t)r * (size_t)nb;
+        for (int64_t b = 0; b < nb; b++) {
+            const uint8_t *pb = pr + b * 16;
+            uint8_t nib[32];
+            for (int j = 0; j < 16; j++) {
+                nib[2 * j]     = pb[j] & 0x0f;
+                nib[2 * j + 1] = pb[j] >> 4;
+            }
+            o[0] = sr[b];
+            for (int j = 0; j < 16; j++) o[1 + j] = (uint8_t)(nib[j] | (nib[j + 16] << 4));
+            o += 17;
+        }
+    }
+    return (size_t)nrows * (size_t)nb * 17;
+}
+
+static const float ds4q_mxfp4_values[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+/* Same decoding as ds4.c (ds4_e8m0_to_f32 + ds4_vec_dot_mxfp4_f32). */
+static inline float ds4q_e8m0_to_f32(uint8_t e) {
+    return ds4q_f32_from_bits(e == 0 ? UINT32_C(0x00400000) : (uint32_t)e << 23);
+}
+
+void ds4q_dequantize_mxfp4_row(const void *src, float *dst, int64_t ncols) {
+    const uint8_t *b = (const uint8_t *)src;
+    for (int64_t i = 0; i < ncols; i += 32, b += 17) {
+        const float d = ds4q_e8m0_to_f32(b[0]);
+        for (int j = 0; j < 16; j++) {
+            dst[i + j]      = d * ds4q_mxfp4_values[b[1 + j] & 0x0f];
+            dst[i + j + 16] = d * ds4q_mxfp4_values[b[1 + j] >> 4];
+        }
+    }
+}
+
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix) {
@@ -1280,7 +1332,7 @@ void ds4q_f32_to_bf16_row(const float *src, uint16_t *dst, int64_t n) {
 
 typedef struct {
     ds4q_type   dst_type;
-    int         src_fmt; /* 0=F32, 1=F16, 2=BF16 */
+    int         src_fmt; /* 0=F32, 1=F16, 2=BF16, 3=ds4 MXFP4 blocks */
     const void *src;
     uint8_t    *dst;
     int64_t     row_start;
@@ -1302,6 +1354,11 @@ static void *ds4q_mt_worker(void *arg) {
     }
     for (int64_t r = t->row_start; r < t->row_end; r++) {
         uint8_t *dst_row = t->dst + (size_t)r * t->dst_row_bytes;
+        if (t->src_fmt == 3 && t->dst_type == DS4Q_TYPE_MXFP4) {
+            const size_t rb = (size_t)(ncols / 32) * 17;
+            memcpy(dst_row, (const uint8_t *)t->src + (size_t)r * rb, rb);
+            continue;
+        }
         if (!need_f32) {
             const size_t elem_sz = (t->src_fmt == 0) ? 4 : 2;
             memcpy(dst_row, (const uint8_t *)t->src + (size_t)r * (size_t)ncols * elem_sz,
@@ -1314,6 +1371,10 @@ static void *ds4q_mt_worker(void *arg) {
         } else if (t->src_fmt == 1) {
             const uint16_t *hsrc = (const uint16_t *)t->src + (size_t)r * (size_t)ncols;
             for (int64_t c = 0; c < ncols; c++) row_f32[c] = ds4q_f16_to_f32(hsrc[c]);
+            fsrc = row_f32;
+        } else if (t->src_fmt == 3) {
+            const uint8_t *msrc = (const uint8_t *)t->src + (size_t)r * (size_t)(ncols / 32) * 17;
+            ds4q_dequantize_mxfp4_row(msrc, row_f32, ncols);
             fsrc = row_f32;
         } else {
             const uint16_t *bsrc = (const uint16_t *)t->src + (size_t)r * (size_t)ncols;

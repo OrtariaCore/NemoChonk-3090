@@ -66,9 +66,16 @@ void ds4q_quantize_init(ds4q_type type);
 size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
                            int64_t start, int64_t nrows, int64_t ncols,
                            const float *imatrix);
-/* Multi-threaded row-streaming quantization directly from raw F32 (0), F16 (1), or BF16 (2). */
+/* Multi-threaded row-streaming quantization directly from raw F32 (0), F16 (1), BF16 (2),
+ * or ds4 MXFP4 17-byte blocks (3, dequantized row by row; copied as-is for MXFP4 output). */
 size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
                             int64_t nrows, int64_t ncols, int n_threads);
+
+/* Native MXFP4 (OCP packing: elem 2j low nibble, 2j+1 high; E8M0 scale per 32)
+ * -> ds4 block_mxfp4, bit-exact nibble shuffle. Returns bytes written. */
+size_t ds4q_mxfp4_ocp_repack(const uint8_t *packed, const uint8_t *scales, void *dst,
+                             int64_t nrows, int64_t ncols);
+void ds4q_dequantize_mxfp4_row(const void *src, float *dst, int64_t ncols);
 
 float ds4q_f16_to_f32(uint16_t bits);
 float ds4q_bf16_to_f32(uint16_t bits);

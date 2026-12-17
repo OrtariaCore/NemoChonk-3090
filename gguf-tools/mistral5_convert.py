@@ -297,6 +297,21 @@ class QuantsLib:
             ctypes.c_int,
         ]
         lib.ds4q_quantize_raw_mt.restype = ctypes.c_size_t
+        if hasattr(lib, "ds4q_mxfp4_ocp_repack"):
+            lib.ds4q_mxfp4_ocp_repack.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_void_p,
+                ctypes.c_int64,
+                ctypes.c_int64,
+            ]
+            lib.ds4q_mxfp4_ocp_repack.restype = ctypes.c_size_t
+            lib.ds4q_dequantize_mxfp4_row.argtypes = [
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_int64,
+            ]
+            lib.ds4q_dequantize_mxfp4_row.restype = None
         lib.ds4q_quantize_init(QTYPE_IQ2_XXS)
         self._lib = lib
         return lib
@@ -325,6 +340,42 @@ class QuantsLib:
         )
         if written != nbytes:
             fail(f"ds4q_quantize_raw_mt wrote {written} bytes, expected {nbytes}")
+        return bytes(out)
+
+    def mxfp4_ocp_repack(self, packed: bytes, scales: bytes, nrows: int, ncols: int) -> bytes:
+        """Native OCP-packed MXFP4 (u8 [nrows, ncols/2] + E8M0 u8 [nrows, ncols/32])
+        -> ds4/GGML MXFP4 blocks. Bit-exact nibble shuffle, no dequantization."""
+        lib = self._ensure_lib()
+        if not hasattr(lib, "ds4q_mxfp4_ocp_repack"):
+            fail(f"{self.lib_path} is too old (no ds4q_mxfp4_ocp_repack); rebuild with `make -C gguf-tools quants-shared`")
+        if ncols % 32 != 0 or len(packed) != nrows * ncols // 2 or len(scales) != nrows * ncols // 32:
+            fail(f"MXFP4 repack: bad sizes packed={len(packed)} scales={len(scales)} for [{nrows}, {ncols}]")
+        nbytes = nrows * (ncols // 32) * 17
+        out = bytearray(nbytes)
+        out_buf = (ctypes.c_char * nbytes).from_buffer(out)
+        written = lib.ds4q_mxfp4_ocp_repack(packed, scales, ctypes.cast(out_buf, ctypes.c_void_p), nrows, ncols)
+        if written != nbytes:
+            fail(f"ds4q_mxfp4_ocp_repack wrote {written} bytes, expected {nbytes}")
+        del out_buf
+        return bytes(out)
+
+    def encode_mxfp4_blocks_mt(self, blocks: bytes, shape: tuple[int, ...], qtype: int, n_threads: int = 16) -> bytes:
+        """ds4 MXFP4 blocks -> qtype. MXFP4 is a passthrough; other types are
+        dequantized row by row (exact ds4 decode) and re-quantized in C threads."""
+        if qtype == QTYPE_MXFP4:
+            return blocks
+        lib = self._ensure_lib()
+        ncols = shape[0]
+        nrows = prod(shape[1:]) if len(shape) > 1 else 1
+        nbytes = qtype_nbytes(qtype, shape)
+        out = bytearray(nbytes)
+        out_buf = (ctypes.c_char * nbytes).from_buffer(out)
+        written = lib.ds4q_quantize_raw_mt(
+            qtype, 3, ctypes.c_char_p(blocks), ctypes.cast(out_buf, ctypes.c_void_p), nrows, ncols, n_threads
+        )
+        if written != nbytes:
+            fail(f"ds4q_quantize_raw_mt(mxfp4) wrote {written} bytes, expected {nbytes}")
+        del out_buf
         return bytes(out)
 
     def encode_f32_array(self, arr: array.array, shape: tuple[int, ...], qtype: int) -> bytes:
@@ -415,6 +466,7 @@ class SafetensorsStore:
         self.src_dir = src_dir
         self.index: dict[str, tuple[str, dict, int]] = {}
         self._fps: dict[str, object] = {}
+        self.drop_cache = True
         files = sorted(glob.glob(os.path.join(src_dir, "*.safetensors")))
         if not files:
             fail(f"No .safetensors files found in {src_dir}")
@@ -449,7 +501,11 @@ class SafetensorsStore:
         start, end = info["data_offsets"]
         fp = self._fps[path]
         fp.seek(base + start)
-        return fp.read(end - start), dtype, shape
+        raw = fp.read(end - start)
+        if self.drop_cache and hasattr(os, "posix_fadvise"):
+            # Do not let a 63 GB checkpoint pile up in the page cache of a shared host.
+            os.posix_fadvise(fp.fileno(), base + start, end - start, os.POSIX_FADV_DONTNEED)
+        return raw, dtype, shape
 
     def read_f32(self, key: str) -> tuple[array.array, list[int]]:
         raw, dtype, shape = self.read_raw(key)
@@ -751,6 +807,7 @@ class StreamingGGUFWriter:
             if data_start > len(header):
                 fp.write(b"\x00" * (data_start - len(header)))
             cur = 0
+            since_sync = 0
             for idx, (name, _, _, expected_nbytes, writer_fn) in enumerate(self.plan):
                 off = offsets[idx]
                 if off > cur:
@@ -760,6 +817,14 @@ class StreamingGGUFWriter:
                 if written != expected_nbytes:
                     fail(f"tensor {name} streamed {written} bytes, expected {expected_nbytes}")
                 cur += written
+                since_sync += written
+                if since_sync >= (1 << 30) and hasattr(os, "posix_fadvise"):
+                    # Bound dirty/cached output pages (the converter may run under a
+                    # tight cgroup MemoryMax on a shared host).
+                    fp.flush()
+                    os.fdatasync(fp.fileno())
+                    os.posix_fadvise(fp.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    since_sync = 0
         return total_bytes
 
 
@@ -771,7 +836,10 @@ def convert_checkpoint(
     lib_path: str | None,
     tokenizer_path: str | None = None,
     n_threads: int = 16,
+    expert_down_qtype: int | None = None,
 ) -> None:
+    if expert_down_qtype is None:
+        expert_down_qtype = expert_qtype
     cfg = parse_checkpoint_config(src_dir)
     store = SafetensorsStore(src_dir)
     ql = QuantsLib(lib_path)
@@ -960,14 +1028,27 @@ def convert_checkpoint(
 
     # Stream all routed expert stacks at the tail of the GGUF (one expert at a time)
     for exp_idx, (gguf_name, lp, wname, in_d, out_d) in enumerate(deferred_experts):
+        # w1 = up (gate-less squared-ReLU expert), w2 = down: optional asymmetric quant.
+        qt = expert_down_qtype if wname == "w2" else expert_qtype
         stacked_key = f"{lp}.experts.{wname}"
+        native_mxfp4 = False
         if store.has(stacked_key):
             info = store.info(stacked_key)
             if info["shape"] != [NE, in_d, out_d]:
                 fail(f"{stacked_key}: expected {[NE, in_d, out_d]}, got {info['shape']}")
         else:
             info = store.info(f"{lp}.experts.0.{wname}.weight")
-            if info["shape"] != [out_d, in_d]:
+            native_mxfp4 = info["dtype"] == "U8" and store.has(f"{lp}.experts.0.{wname}.weight_scale")
+            if native_mxfp4:
+                # Native MXFP4 checkpoint (params.json "PackMxfp4RoutedExperts"):
+                # u8 [out, in/2] packed E2M1 + u8 [out, in/32] E8M0 scales.
+                sinfo = store.info(f"{lp}.experts.0.{wname}.weight_scale")
+                if info["shape"] != [out_d, in_d // 2] or sinfo["shape"] != [out_d, in_d // 32] or sinfo["dtype"] != "U8":
+                    fail(
+                        f"{lp}.experts.0.{wname}: native MXFP4 expected weight {[out_d, in_d // 2]} + "
+                        f"weight_scale {[out_d, in_d // 32]}, got {info['shape']} + {sinfo['shape']} {sinfo['dtype']}"
+                    )
+            elif info["shape"] != [out_d, in_d]:
                 fail(f"{lp}.experts.0.{wname}.weight: expected {[out_d, in_d]}, got {info['shape']}")
 
         gguf_shape = (in_d, out_d, NE)
@@ -981,15 +1062,37 @@ def convert_checkpoint(
             _out=out_d,
             _idx=exp_idx,
             _tot=len(deferred_experts),
+            _qt=qt,
+            _native=native_mxfp4,
         ) -> int:
             skey = f"{_lp}.experts.{_wn}"
             if store.has(skey):
                 arr, _ = store.read_f32(skey)
                 arr = transpose_3d_in_out(arr, NE, _in, _out)
-                payload = ql.encode_f32_array(arr, (_in, _out, NE), expert_qtype)
+                payload = ql.encode_f32_array(arr, (_in, _out, NE), _qt)
                 fp.write(payload)
                 return len(payload)
             written = 0
+            if _native:
+                # MXFP4 -> MXFP4: bit-exact repack. Other targets: exact ds4 MXFP4
+                # decode then re-quantization, row by row in C threads (bounded RAM).
+                batch_e = 32
+                for e0 in range(0, NE, batch_e):
+                    e1 = min(NE, e0 + batch_e)
+                    blocks = []
+                    for e in range(e0, e1):
+                        packed, dt, sh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight")
+                        scales, sdt, ssh = store.read_raw(f"{_lp}.experts.{e}.{_wn}.weight_scale")
+                        if dt != "U8" or sdt != "U8" or sh != [_out, _in // 2] or ssh != [_out, _in // 32]:
+                            fail(f"{_lp}.experts.{e}.{_wn}: unexpected native MXFP4 layout {dt}{sh} + {sdt}{ssh}")
+                        blocks.append(ql.mxfp4_ocp_repack(packed, scales, _out, _in))
+                    joined = b"".join(blocks)
+                    del blocks
+                    payload = ql.encode_mxfp4_blocks_mt(joined, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
+                    fp.write(payload)
+                    written += len(payload)
+                print(f"  [{_idx + 1:2d}/{_tot}] {_gname} native-mxfp4 -> qtype {_qt} ({written / (1 << 20):.1f} MiB)", flush=True)
+                return written
             # Batch 16 experts per C multithreaded call for maximal throughput & tiny RAM (~100 MB)
             batch_e = 16
             for e0 in range(0, NE, batch_e):
@@ -1006,13 +1109,13 @@ def convert_checkpoint(
                         fail(f"mixed dtypes in {_lp}.experts.*.{_wn}")
                     chunks.append(raw)
                 joined = b"".join(chunks)
-                payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), expert_qtype, n_threads=n_threads)
+                payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
                 fp.write(payload)
                 written += len(payload)
             print(f"  [{_idx + 1:2d}/{_tot}] {_gname} ({written / (1 << 20):.1f} MiB)", flush=True)
             return written
 
-        w.plan_tensor(gguf_name, gguf_shape, expert_qtype, _write_exps)
+        w.plan_tensor(gguf_name, gguf_shape, qt, _write_exps)
 
     try:
         total_bytes = w.write(out_path)
@@ -1782,6 +1885,12 @@ def main() -> None:
     ap.add_argument("--out", required=True, help="Output GGUF file path")
     ap.add_argument("--quant", default="f32", choices=sorted(QTYPE_BY_NAME.keys()), help="Quantization for dense projections")
     ap.add_argument("--expert-quant", default=None, choices=sorted(QTYPE_BY_NAME.keys()), help="Quantization for routed experts (default: same as --quant)")
+    ap.add_argument(
+        "--expert-down-quant",
+        default=None,
+        choices=sorted(QTYPE_BY_NAME.keys()),
+        help="Quantization for routed expert down projections (w2) on every MoE layer (default: same as --expert-quant)",
+    )
     ap.add_argument("--bias-space", default="score", choices=["score", "logit"], help="Router bias space for --synthetic-mini")
     ap.add_argument("--with-dsa", action="store_true", help="Include DSA indexer tensors in --synthetic-mini")
     ap.add_argument("--with-mtp", action="store_true", help="Include embedded dense-FFN MTP predictor tensors in --synthetic-mini")
@@ -1796,6 +1905,9 @@ def main() -> None:
 
     dense_qtype = QTYPE_BY_NAME[args.quant]
     expert_qtype = QTYPE_BY_NAME[args.expert_quant] if args.expert_quant else dense_qtype
+    expert_down_qtype = QTYPE_BY_NAME[args.expert_down_quant] if args.expert_down_quant else expert_qtype
+    if args.expert_down_quant and not args.src:
+        ap.error("--expert-down-quant is only supported for --src checkpoint conversion")
 
     if args.synthetic_vision:
         build_synthetic_vision(args.out, proj_dim=128, qtype=dense_qtype, seed=args.seed, lib_path=args.quants_lib)
@@ -1824,6 +1936,7 @@ def main() -> None:
             args.quants_lib,
             tokenizer_path=args.tokenizer,
             n_threads=args.threads,
+            expert_down_qtype=expert_down_qtype,
         )
         if args.vision_out:
             convert_vision_checkpoint(args.src, args.vision_out, dense_qtype, args.quants_lib, n_threads=args.threads)
