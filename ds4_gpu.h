@@ -4003,6 +4003,13 @@ int ds4_gpu_m5_rmsnorm_cat_tensor(
         ds4_gpu_tensor *out_cat, const ds4_gpu_tensor *x0, const ds4_gpu_tensor *x1,
         const void *model_map, uint64_t model_size, uint64_t w0_offset, uint64_t w1_offset,
         uint32_t n_tokens, uint32_t dim, float eps);
+int ds4_gpu_m5_lm_head_indexed_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint32_t weight_type, uint32_t full_vocab,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *row_ids,
+        uint32_t sub_vocab, uint32_t in_dim);
+int ds4_gpu_m5_map_id_tensor(
+        ds4_gpu_tensor *dst_id, const ds4_gpu_tensor *src_id, const ds4_gpu_tensor *row_ids);
 int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,

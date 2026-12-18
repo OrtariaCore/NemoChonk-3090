@@ -1617,6 +1617,88 @@ void mul_mat_vec_q8_0_dense_fast_launch(
     }
 }
 
+/* Indexed Q8_0 T=1 matvec for adaptive MTP draft vocabulary: reads W[row_ids[r]] for r in 0..M_sub-1.
+ * Sorted row_ids preserve streaming GDDR6X bandwidth (identical to contiguous dense_fast). */
+__launch_bounds__(128, 6)
+static __global__ void mul_mat_vec_q8_0_indexed_kernel(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        const int32_t * __restrict__ row_ids, float * __restrict__ dst,
+        const uint32_t blocks_per_row, const uint32_t nrows_sub, const uint32_t stride_row_x) {
+    const uint32_t row0 = (blockIdx.x * 4u + threadIdx.y) * 2u;
+    if (row0 >= nrows_sub) return;
+
+    const int lane = (int)threadIdx.x;
+    const int iqs  = (lane & 3) * 2;
+    const int kb0  = lane >> 2;
+    const bool odd_kb = (kb0 & 1) != 0;
+
+    const uint32_t wr0 = (uint32_t)row_ids[row0];
+    const bool has1 = (row0 + 1u < nrows_sub);
+    const uint32_t wr1 = has1 ? (uint32_t)row_ids[row0 + 1u] : wr0;
+
+    const block_q8_0 *w0 = (const block_q8_0 *)vx + (size_t)wr0 * stride_row_x;
+    const block_q8_0 *w1 = (const block_q8_0 *)vx + (size_t)wr1 * stride_row_x;
+    const block_q8_1 *y_base = (const block_q8_1 *)vy;
+
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint32_t kb = (uint32_t)kb0; kb < blocks_per_row; kb += 8u) {
+        const block_q8_1 *yt = y_base + kb;
+        const int u0 = get_int_b4(yt->qs, iqs);
+        const int u1 = get_int_b4(yt->qs, iqs + 1);
+        const float d8 = __low2float(yt->ds);
+
+        float dw;
+        int v0, v1;
+        q8_0_load_v01(w0 + kb, iqs, odd_kb, dw, v0, v1);
+        int sumi = ggml_cuda_dp4a(v0, u0, 0);
+        sumi = ggml_cuda_dp4a(v1, u1, sumi);
+        acc0 += (float)sumi * (dw * d8);
+
+        if (has1) {
+            q8_0_load_v01(w1 + kb, iqs, odd_kb, dw, v0, v1);
+            int sumi1 = ggml_cuda_dp4a(v0, u0, 0);
+            sumi1 = ggml_cuda_dp4a(v1, u1, sumi1);
+            acc1 += (float)sumi1 * (dw * d8);
+        }
+    }
+
+    const float s0 = warp_reduce_sum<32>(acc0);
+    const float s1 = has1 ? warp_reduce_sum<32>(acc1) : 0.0f;
+    if (lane == 0) {
+        dst[row0] = s0;
+        if (has1) dst[row0 + 1u] = s1;
+    }
+}
+
+extern "C" int ds4_mmvq_q8_0_indexed(
+        const void * W, const float * X_f32, const int32_t * row_ids, float * out_f32,
+        int M_sub, int K, cudaStream_t stream) {
+    if (!W || !X_f32 || !row_ids || !out_f32 || M_sub <= 0 || K <= 0 || (K % 256) != 0) return -1;
+    static void *g_idx_y = nullptr;
+    static size_t g_idx_y_cap = 0;
+    const size_t need = (size_t)(K / QK8_1) * sizeof(block_q8_1);
+    if (need > g_idx_y_cap) {
+        const size_t alloc_b = need < 65536u ? 65536u : need;
+        void *np = nullptr;
+        if (cudaMalloc(&np, alloc_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return -2;
+        }
+        if (g_idx_y) (void)cudaFree(g_idx_y);
+        g_idx_y = np;
+        g_idx_y_cap = alloc_b;
+    }
+    quantize_row_q8_1_cuda(X_f32, nullptr, g_idx_y, GGML_TYPE_Q8_0,
+                           (int64_t)K, (int64_t)K, (int64_t)K, (int64_t)K,
+                           (int64_t)K, 1, 1, 1, stream);
+    const uint32_t bpr = (uint32_t)(K / QK8_0);
+    const dim3 grid(((uint32_t)M_sub + 7u) / 8u, 1, 1);
+    const dim3 blk(32, 4, 1);
+    mul_mat_vec_q8_0_indexed_kernel<<<grid, blk, 0, stream>>>(
+        W, g_idx_y, row_ids, out_f32, bpr, (uint32_t)M_sub, bpr);
+    return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
 // ds4: ggml-graph entry points elided.  ds4 calls mul_mat_vec_q_switch_type
 // (above) directly through ds4_mmq.cu and never builds ggml_tensor structs.
 // Re-enable with DS4_MMVQ_INCLUDE_GGML_ENTRIES if the full upstream entries

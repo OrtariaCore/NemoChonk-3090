@@ -3980,3 +3980,36 @@ extern "C" int ds4_gpu_m5_replicate_wr_tensor(ds4_gpu_tensor *R_out, const ds4_g
         (float *)R_out->ptr, (const float *)emb_in->ptr, n_tokens, E4, n_wr);
     return m5_gpu::ok_launch("Mistral 5 replicate_wr");
 }
+
+__global__ static void m5_map_id_kernel(int32_t *dst_id, const int32_t *src_id, const int32_t *row_ids) {
+    dst_id[0] = row_ids[src_id[0]];
+}
+
+extern "C" int ds4_gpu_m5_map_id_tensor(
+        ds4_gpu_tensor *dst_id, const ds4_gpu_tensor *src_id, const ds4_gpu_tensor *row_ids) {
+    if (!dst_id || !src_id || !row_ids) return 0;
+    m5_map_id_kernel<<<1, 1, 0, cuda_decode_stream()>>>(
+        (int32_t *)dst_id->ptr, (const int32_t *)src_id->ptr, (const int32_t *)row_ids->ptr);
+    return m5_gpu::ok_launch("Mistral 5 map_id");
+}
+
+extern "C" int ds4_gpu_m5_lm_head_indexed_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint32_t weight_type, uint32_t full_vocab,
+        const ds4_gpu_tensor *x, const ds4_gpu_tensor *row_ids,
+        uint32_t sub_vocab, uint32_t in_dim) {
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (weight_type != 8u || !out || !model_map || !x || !row_ids || !sub_vocab || !in_dim || (in_dim % 256u) != 0u) return 0;
+    const uint64_t row_b = ((uint64_t)in_dim / 32u) * 34u;
+    const char *wp = m5_gpu::weight_ptr(model_map, model_size, weight_offset, (uint64_t)full_vocab * row_b);
+    if (!wp) return 0;
+    const int rc = ds4_mmvq_q8_0_indexed(
+        (const void *)wp, (const float *)x->ptr, (const int32_t *)row_ids->ptr,
+        (float *)out->ptr, (int)sub_vocab, (int)in_dim, cuda_decode_stream());
+    return rc == 0 ? 1 : 0;
+#else
+    (void)out; (void)model_map; (void)model_size; (void)weight_offset; (void)weight_type;
+    (void)full_vocab; (void)x; (void)row_ids; (void)sub_vocab; (void)in_dim;
+    return 0;
+#endif
+}

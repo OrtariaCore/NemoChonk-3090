@@ -985,6 +985,15 @@ int ds4_mmq_q3_K_moe_precomputed_sqrelu(
     float           clamp_scale,
     cudaStream_t    stream);
 
+int ds4_mmvq_q8_0_indexed(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * row_ids,
+    float         * out_f32,
+    int             M_sub,
+    int             K,
+    cudaStream_t    stream);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif
