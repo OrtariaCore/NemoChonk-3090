@@ -1193,7 +1193,7 @@ int ds4_mmq_dense_impl(
                            (y_values_per_block * sizeof(int));
     const int64_t s13    = ne12 * s12;
 
-    const bool use_stream_k =
+    const bool use_stream_k = getenv("DS4_MMQ_NO_STREAM_K") == NULL &&
         (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
         GGML_CUDA_CC_IS_CDNA(cc);
 
@@ -1309,7 +1309,7 @@ extern "C" int ds4_mmq_q8_0_dense_preq(
     const int64_t s01 = (int64_t)K / QK8_0;
     const int64_t s12 = (int64_t)N * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
 
-    const bool use_stream_k =
+    const bool use_stream_k = getenv("DS4_MMQ_NO_STREAM_K") == NULL &&
         (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
         GGML_CUDA_CC_IS_CDNA(cc);
 
@@ -1656,7 +1656,7 @@ int ds4_mmq_moe_impl(
                             (y_values_per_block * sizeof(int));
     const int64_t s13_mmq = ne12 * s12_mmq;
 
-    const bool use_stream_k =
+    const bool use_stream_k = getenv("DS4_MMQ_NO_STREAM_K") == NULL &&
         (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
         GGML_CUDA_CC_IS_CDNA(cc);
 
@@ -2015,7 +2015,7 @@ int ds4_mmq_moe_pair_impl(
         }
     }
 
-    const bool use_stream_k =
+    const bool use_stream_k = getenv("DS4_MMQ_NO_STREAM_K") == NULL &&
         (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ||
         GGML_CUDA_CC_IS_CDNA(cc);
     /* The fused target-prefill path receives a true top-k assignment: one
@@ -5936,6 +5936,13 @@ extern "C" int ds4_mmq_q4_K_moe_pair_raw_vec(
     return ds4_mmq_moe_pair_raw_vec_impl<GGML_TYPE_Q4_K>(
         "ds4_mmq_q4_K_moe_pair_raw_vec", W_a, W_b, X, ids, out_a, out_b,
         M, K, n_tokens, n_experts, n_expert_used, stream);
+}
+
+extern "C" int ds4_mmq_q4_K_dense_vec(
+        const void * W, const float * X, float * out,
+        int M, int N, int K, cudaStream_t stream) {
+    return ds4_mmq_dense_vec_impl<GGML_TYPE_Q4_K>(
+        "ds4_mmq_q4_K_dense_vec", W, X, out, M, N, K, stream);
 }
 
 extern "C" int ds4_mmq_q8_0_dense_vec(

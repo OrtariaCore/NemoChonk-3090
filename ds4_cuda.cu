@@ -35272,6 +35272,9 @@ extern "C" int ds4_gpu_matmul_quant_rows_scalar_tensor(
     return 0;
 }
 
+/* DS4_Q4K_DENSE_VEC=1: MMVQ for Q4_K dense matmuls with <= 8 tokens (faster, not bit-identical to MMQ). */
+static const int g_q4k_dense_vec = (getenv("DS4_Q4K_DENSE_VEC") != NULL && atoi(getenv("DS4_Q4K_DENSE_VEC")) != 0);
+
 static int cuda_matmul_mmq_dense_quant(
         ds4_gpu_tensor       *out,
         const void           *model_map,
@@ -35325,6 +35328,12 @@ static int cuda_matmul_mmq_dense_quant(
             cuda_decode_stream());
         break;
     case 12u:
+        if (n_tok <= 8u && g_q4k_dense_vec) {
+            rc = ds4_mmq_q4_K_dense_vec(weights, (const float *)x->ptr,
+                (float *)out->ptr, (int)out_dim, (int)n_tok, (int)in_dim,
+                cuda_decode_stream());
+            if (rc == 0) break;
+        }
         rc = ds4_mmq_q4_K_dense(weights, (const float *)x->ptr,
             (float *)out->ptr, (int)out_dim, (int)n_tok, (int)in_dim,
             cuda_decode_stream());

@@ -74388,6 +74388,9 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     return rc != 0;
 }
 
+/* DS4_M5_PROFILE: wall time split between prefill chunks (T > 2) and decode steps. */
+static double g_m5_prof_prefill_ms, g_m5_prof_decode_ms;
+static uint64_t g_m5_prof_prefill_tok, g_m5_prof_decode_calls, g_m5_prof_decode_tok;
 static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
     ds4_gpu_decode_graphs_invalidate();
@@ -74396,6 +74399,13 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
                 (unsigned long long)g->ssd_hits, (unsigned long long)g->ssd_misses,
                 (g->ssd_hits + g->ssd_misses) ? (100.0 * (double)g->ssd_hits / (double)(g->ssd_hits + g->ssd_misses)) : 0.0,
                 g->ssd_wait_ms, g->ssd_io_ms, (unsigned long long)g->ram_swaps);
+    }
+    if (getenv("DS4_M5_PROFILE")) {
+        fprintf(stderr, "ds4: m5 time profile: prefill %llu tok in %.1f ms (%.1f tok/s), decode %llu calls / %llu tok in %.1f ms (%.2f ms/call)\n",
+                (unsigned long long)g_m5_prof_prefill_tok, g_m5_prof_prefill_ms,
+                g_m5_prof_prefill_ms > 0 ? 1000.0 * (double)g_m5_prof_prefill_tok / g_m5_prof_prefill_ms : 0.0,
+                (unsigned long long)g_m5_prof_decode_calls, (unsigned long long)g_m5_prof_decode_tok, g_m5_prof_decode_ms,
+                g_m5_prof_decode_calls ? g_m5_prof_decode_ms / (double)g_m5_prof_decode_calls : 0.0);
     }
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         ds4_gpu_tensor_free(g->kv_k[il]);
@@ -74957,7 +74967,9 @@ static void *m5_ram_init_worker(void *arg) {
     const uint64_t ub = g->ssd_up_exp_bytes, db = g->ssd_dn_exp_bytes;
     uint8_t *stage = ds4_gpu_host_alloc(ub + db);
     if (!stage) { c->failed = 1; return NULL; }
-    for (uint32_t i = c->worker; i < c->n_jobs && !c->failed; i += c->n_workers) {
+    const uint32_t j0 = (uint32_t)((uint64_t)c->n_jobs * c->worker / c->n_workers);
+    const uint32_t j1 = (uint32_t)((uint64_t)c->n_jobs * (c->worker + 1u) / c->n_workers);
+    for (uint32_t i = j0; i < j1 && !c->failed; i++) {
         const m5_ram_job *j = &c->jobs[i];
         uint8_t *du, *dd;
         if (j->vslot >= 0) { du = stage; dd = stage + ub; }
@@ -74981,6 +74993,11 @@ static void *m5_ram_init_worker(void *arg) {
     }
     ds4_gpu_host_free(stage);
     return NULL;
+}
+
+static int m5_ram_job_cmp(const void *a, const void *b) {
+    const uint64_t x = ((const m5_ram_job *)a)->up_off, y = ((const m5_ram_job *)b)->up_off;
+    return x < y ? -1 : (x > y ? 1 : 0);
 }
 
 static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t T) {
@@ -75052,6 +75069,8 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
             g->ram_layer_slot[(size_t)il * NE + e] = jobs[i].rslot;
         }
     }
+    /* read in file order: contiguous ranges per worker */
+    qsort(jobs, n_keys, sizeof(m5_ram_job), m5_ram_job_cmp);
     /* LRU: hottest at head (insert coldest first) */
     for (int32_t i = (int32_t)g->ssd_n_slots - 1; i >= 0; i--) m5_ssd_lru_insert_head(g, i);
     g->ssd_free_next = g->ssd_n_slots;
@@ -75370,7 +75389,20 @@ static bool m5_tp_sum_partial(ds4_m5_gpu_graph *g, ds4_gpu_tensor *x,
 #endif
 }
 
+static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, uint32_t n_tokens, bool all_logits,
+                                       float *logits_out, int32_t *argmax_out);
 static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, uint32_t n_tokens, bool all_logits,
+                                       float *logits_out, int32_t *argmax_out) {
+    const double t0 = m5_now_ms();
+    const bool ok = m5_graph_forward_tokens_ex_impl(g, m, w, tokens, n_tokens, all_logits, logits_out, argmax_out);
+    const double dt = m5_now_ms() - t0;
+    if (n_tokens > 4u) { g_m5_prof_prefill_ms += dt; g_m5_prof_prefill_tok += n_tokens; }
+    else { g_m5_prof_decode_ms += dt; g_m5_prof_decode_calls++; g_m5_prof_decode_tok += n_tokens; }
+    return ok;
+}
+static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        const int *tokens, uint32_t n_tokens, bool all_logits,
                                        float *logits_out, int32_t *argmax_out) {
     if (!g || n_tokens == 0 || n_tokens > g->cap_tokens || g->pos + n_tokens > g->ctx_cap) return false;
