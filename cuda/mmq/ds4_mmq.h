@@ -969,6 +969,22 @@ int ds4_mmq_q3_K_moe_precomputed(
     const int32_t * xmap,
     cudaStream_t    stream);
 
+int ds4_mmq_q3_K_moe_precomputed_sqrelu(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids_src1,
+    const int32_t * ids_dst,
+    const int32_t * expert_bounds,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_rows,
+    int             n_experts,
+    int             ncols_max,
+    const int32_t * xmap,
+    float           clamp_scale,
+    cudaStream_t    stream);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

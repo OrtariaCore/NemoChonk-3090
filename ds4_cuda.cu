@@ -3344,7 +3344,7 @@ extern "C" void ds4_gpu_host_free(void *ptr) {
  * compute (PCIe is full duplex, the 3090 has two copy engines). */
 static cudaStream_t g_m5_h2d_stream, g_m5_d2h_stream;
 static cudaEvent_t  g_m5_h2d_ev[2], g_m5_d2h_ev[2];
-static cudaEvent_t  g_m5_bank_h2d_ev[4], g_m5_bank_comp_ev[4];
+static cudaEvent_t  g_m5_bank_h2d_ev[16], g_m5_bank_comp_ev[16];
 static cudaEvent_t  g_m5_router_ev, g_m5_h2d_ready_ev;
 static uint32_t     g_m5_swap_batch;
 
@@ -3361,7 +3361,7 @@ static int m5_swap_streams_init(void) {
             cudaEventCreateWithFlags(&g_m5_d2h_ev[i], cudaEventDisableTiming) != cudaSuccess) return 0;
         (void)cudaEventRecord(g_m5_d2h_ev[i], g_m5_d2h_stream);
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 16; i++) {
         if (cudaEventCreateWithFlags(&g_m5_bank_h2d_ev[i], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&g_m5_bank_comp_ev[i], cudaEventDisableTiming) != cudaSuccess) return 0;
         (void)cudaEventRecord(g_m5_bank_comp_ev[i], (cudaStream_t)0);
@@ -3508,7 +3508,7 @@ extern "C" int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *d
                                      n, vslot, ram_up, ram_dn, 1, 0);
 }
 
-/* Streaming H2D-only prefill ping-pong bank helpers (up to 4 banks; ZERO D2H, ZERO hotlist eviction). */
+/* Streaming H2D-only prefill ping-pong bank helpers (up to 16 banks; ZERO D2H, ZERO hotlist eviction). */
 extern "C" int ds4_gpu_m5_stream_sync_prev_d2h(void) {
     if (!m5_swap_streams_init()) return 0;
     if (cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[0], 0) != cudaSuccess ||
@@ -3524,7 +3524,7 @@ extern "C" int ds4_gpu_m5_stream_bank_h2d(ds4_gpu_tensor *up_pool, ds4_gpu_tenso
                                           void *const *ram_up, void *const *ram_dn) {
     if (!n) return 1;
     if (!m5_swap_streams_init()) return 0;
-    const uint32_t b = bank_id & 3u;
+    const uint32_t b = bank_id & 15u;
     if (cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_bank_comp_ev[b], 0) != cudaSuccess) {
         return cuda_ok(cudaGetLastError(), "m5 stream bank wait comp");
     }
@@ -3541,13 +3541,13 @@ extern "C" int ds4_gpu_m5_stream_bank_h2d(ds4_gpu_tensor *up_pool, ds4_gpu_tenso
 
 extern "C" int ds4_gpu_m5_stream_bank_wait_h2d(uint32_t bank_id) {
     if (!m5_swap_streams_init()) return 0;
-    const uint32_t b = bank_id & 3u;
+    const uint32_t b = bank_id & 15u;
     return cuda_ok(cudaStreamWaitEvent(cuda_decode_stream(), g_m5_bank_h2d_ev[b], 0), "m5 stream wait h2d");
 }
 
 extern "C" int ds4_gpu_m5_stream_bank_mark_comp(uint32_t bank_id) {
     if (!m5_swap_streams_init()) return 0;
-    const uint32_t b = bank_id & 3u;
+    const uint32_t b = bank_id & 15u;
     return cuda_ok(cudaEventRecord(g_m5_bank_comp_ev[b], cuda_decode_stream()), "m5 stream mark comp");
 }
 

@@ -75474,9 +75474,29 @@ static bool m5_ssd_run_stream_prefill_layer(ds4_m5_gpu_graph *g, const ds4_layer
     const int32_t *top_idx = g->ssd_top_idx_host;
     const int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
     const int32_t *ram_map = g->ram_layer_slot + (size_t)il * NE;
-    const uint32_t bank_sz = g->ssd_scratch_n / 2u;
     const uint32_t max_rows = g->moe_h_row_cap ? g->moe_h_row_cap : total;
+    static int cfg_bank_sz = -1, cfg_vrows = -1, cfg_no_interleave = -1;
+    if (cfg_bank_sz < 0) {
+        const char *e = getenv("DS4_M5_STREAM_BANK_SZ");
+        cfg_bank_sz = (e && atoi(e) > 0) ? atoi(e) : 16;
+        const char *ve = getenv("DS4_M5_STREAM_VROWS");
+        cfg_vrows = (ve && atoi(ve) > 0) ? atoi(ve) : 1536;
+        cfg_no_interleave = getenv("DS4_M5_STREAM_NO_INTERLEAVE") != NULL;
+    }
+    uint32_t bank_sz = (uint32_t)cfg_bank_sz;
+    if (bank_sz < 4u) bank_sz = 4u;
+    if (bank_sz > g->ssd_scratch_n / 2u) bank_sz = g->ssd_scratch_n / 2u;
     if (NE > 1024u || bank_sz == 0u) return false;
+    uint32_t banks_a = g->ssd_scratch_n / bank_sz;
+    uint32_t banks_b = (g->swap_scr_up && g->swap_scr_dn) ? (g->swap_scr_n / bank_sz) : 0u;
+    while (banks_a + banks_b > 16u) {
+        if (banks_b > banks_a) banks_b--; else banks_a--;
+    }
+    const uint32_t n_banks = banks_a + banks_b;
+    if (n_banks < 2u) return false;
+    uint32_t v_row_cap = cfg_no_interleave ? max_rows : (uint32_t)cfg_vrows;
+    if (v_row_cap > max_rows) v_row_cap = max_rows;
+    if (v_row_cap < 256u) v_row_cap = max_rows < 256u ? max_rows : 256u;
 
     uint16_t cnt[1024];
     memset(cnt, 0, (size_t)NE * sizeof(uint16_t));
@@ -75538,34 +75558,36 @@ static bool m5_ssd_run_stream_prefill_layer(ds4_m5_gpu_graph *g, const ds4_layer
     const uint32_t bk_lo[4]  = { 33u, 17u, 9u, 1u };
     const uint32_t bk_hi[4]  = { 65535u, 32u, 16u, 8u };
     const uint32_t bk_cap[4] = { layer_max_cols, 32u, 16u, 8u };
-    const uint32_t n_banks = (g->swap_scr_up && g->swap_scr_dn && g->swap_scr_n >= 2u * bank_sz) ? 4u : 2u;
-
-    m5_sbatch v_batches[64], r_batches[64];
+    m5_sbatch v_batches[128], r_batches[128];
     uint32_t n_vb = 0, n_rb = 0;
 
     for (uint32_t bk = 0; bk < 4u; bk++) {
         uint32_t i = 0;
         while (i < n_vram && vram_list[i].cnt > bk_hi[bk]) i++;
         while (i < n_vram && vram_list[i].cnt >= bk_lo[bk]) {
-            if (n_vb >= 64u) return false;
+            if (n_vb >= 128u) return false;
             m5_sbatch *b = &v_batches[n_vb++];
             b->first_idx = i;
             b->n_exp = 0;
             b->n_rows = 0;
             b->max_cols = bk_cap[bk];
             while (i < n_vram && vram_list[i].cnt >= bk_lo[bk] &&
-                   (b->n_exp == 0u || b->n_rows + vram_list[i].cnt <= max_rows)) {
+                   (b->n_exp == 0u || b->n_rows + vram_list[i].cnt <= v_row_cap)) {
                 b->n_rows += vram_list[i].cnt;
                 b->n_exp++;
                 i++;
             }
         }
     }
-    for (uint32_t bk = 0; bk < 4u; bk++) {
+    /* Order RAM batches smallest-bucket first ([1..8] -> [9..16] -> [17..32] -> [33+]) when
+     * interleaving: fills all initial banks 100%, frees banks rapidly right after Shared Expert
+     * so the copy engine never stalls, and puts compute-heavy [33+] batches at the tail. */
+    for (int bi_bk = 0; bi_bk < 4; bi_bk++) {
+        const uint32_t bk = cfg_no_interleave ? (uint32_t)bi_bk : (uint32_t)(3 - bi_bk);
         uint32_t i = 0;
         while (i < n_ram && ram_list[i].cnt > bk_hi[bk]) i++;
         while (i < n_ram && ram_list[i].cnt >= bk_lo[bk]) {
-            if (n_rb >= 64u) return false;
+            if (n_rb >= 128u) return false;
             m5_sbatch *b = &r_batches[n_rb++];
             b->first_idx = i;
             b->n_exp = 0;
@@ -75646,15 +75668,15 @@ static bool m5_ssd_run_stream_prefill_layer(ds4_m5_gpu_graph *g, const ds4_layer
         if (ok && n_rb > 0u) ok = ds4_gpu_m5_stream_sync_prev_d2h() != 0;
     }
 
-    /* Enqueue H2D for RAM batch rb into its ping-pong scratch bank (banks 0..1 in ssd_scratch,
-     * banks 2..3 in swap_scr -> up to 96 slots prefetched across Mixer + Shared + VRAM MoE!). */
+    /* Enqueue H2D for RAM batches into fine ping-pong scratch banks (banks 0..banks_a-1 in
+     * ssd_scratch, banks banks_a..n_banks-1 in swap_scr -> up to 96 slots across 6-8+ banks). */
     void *h2d_up[128], *h2d_dn[128];
     const uint64_t ub = g->ssd_up_exp_bytes, db = g->ssd_dn_exp_bytes;
     const uint32_t cache_n = g->ssd_cache_slots;
 
-#define M5_BANK_UP(BK) ((BK) < 2u ? g->ssd_up_pool : g->swap_scr_up)
-#define M5_BANK_DN(BK) ((BK) < 2u ? g->ssd_dn_pool : g->swap_scr_dn)
-#define M5_BANK_SLOT0(BK) ((BK) < 2u ? (cache_n + (BK) * bank_sz) : (((BK) - 2u) * bank_sz))
+#define M5_BANK_UP(BK) ((BK) < banks_a ? g->ssd_up_pool : g->swap_scr_up)
+#define M5_BANK_DN(BK) ((BK) < banks_a ? g->ssd_dn_pool : g->swap_scr_dn)
+#define M5_BANK_SLOT0(BK) ((BK) < banks_a ? (cache_n + (BK) * bank_sz) : (((BK) - banks_a) * bank_sz))
 
 #define M5_ENQUEUE_RAM_BATCH(RB_IDX) do { \
         const m5_sbatch *_rb = &r_batches[(RB_IDX)]; \
@@ -75669,31 +75691,71 @@ static bool m5_ssd_run_stream_prefill_layer(ds4_m5_gpu_graph *g, const ds4_layer
                 _rb->bank, M5_BANK_SLOT0(_rb->bank), _rb->n_exp, h2d_up, h2d_dn) != 0; \
     } while (0)
 
-    /* Kick off H2D of up to n_banks (4) RAM batches immediately to overlap Mixer+Shared+VRAM MoE! */
-    for (uint32_t pre = 0; pre < n_banks && pre < n_rb && ok; pre++) {
-        M5_ENQUEUE_RAM_BATCH(pre);
+    /* Kick off H2D of up to n_banks RAM batches immediately to overlap Mixer + Shared Expert! */
+    double bank_done_us[128];
+    double h2d_tail_us = 0.0;
+    uint32_t enq = 0;
+    for (; enq < n_banks && enq < n_rb && ok; enq++) {
+        M5_ENQUEUE_RAM_BATCH(enq);
+        h2d_tail_us += (double)r_batches[enq].n_exp * 112.0;
+        bank_done_us[enq] = h2d_tail_us;
     }
 
-    /* Run all VRAM-resident hotlist experts first (zero PCIe wait!) */
-    for (uint32_t bi = 0; bi < n_vb && ok; bi++) {
-        const m5_sbatch *b = &v_batches[bi];
-        ok = ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent, g->ssd_up_pool, g->ssd_dn_pool,
-                0u, l->ffn_up_exps->type, map_g, b->off_src1, b->off_dst, b->off_bounds, b->off_xmap,
-                b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
-    }
-
-    /* Stream remaining RAM batches through the ping-pong scratch banks */
-    for (uint32_t rb = 0; rb < n_rb && ok; rb++) {
-        const m5_sbatch *b = &r_batches[rb];
-        ok = ok && ds4_gpu_m5_stream_bank_wait_h2d(b->bank) != 0;
-        ok = ok && ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent,
-                M5_BANK_UP(b->bank), M5_BANK_DN(b->bank),
-                M5_BANK_SLOT0(b->bank), l->ffn_up_exps->type, map_g,
-                b->off_src1, b->off_dst, b->off_bounds, -1,
-                b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
-        ok = ok && ds4_gpu_m5_stream_bank_mark_comp(b->bank) != 0;
-        if (ok && rb + n_banks < n_rb) {
-            M5_ENQUEUE_RAM_BATCH(rb + n_banks);
+    if (cfg_no_interleave) {
+        for (uint32_t bi = 0; bi < n_vb && ok; bi++) {
+            const m5_sbatch *b = &v_batches[bi];
+            ok = ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent, g->ssd_up_pool, g->ssd_dn_pool,
+                    0u, l->ffn_up_exps->type, map_g, b->off_src1, b->off_dst, b->off_bounds, b->off_xmap,
+                    b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
+        }
+        for (uint32_t rb = 0; rb < n_rb && ok; rb++) {
+            const m5_sbatch *b = &r_batches[rb];
+            ok = ok && ds4_gpu_m5_stream_bank_wait_h2d(b->bank) != 0;
+            ok = ok && ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent,
+                    M5_BANK_UP(b->bank), M5_BANK_DN(b->bank),
+                    M5_BANK_SLOT0(b->bank), l->ffn_up_exps->type, map_g,
+                    b->off_src1, b->off_dst, b->off_bounds, -1,
+                    b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
+            ok = ok && ds4_gpu_m5_stream_bank_mark_comp(b->bank) != 0;
+            if (ok && enq < n_rb) {
+                M5_ENQUEUE_RAM_BATCH(enq++);
+            }
+        }
+    } else {
+        /* Dual-stream virtual-clock scheduler: consume ready RAM banks early to refill the
+         * copy engine immediately, and run sliced VRAM MoE batches whenever the next RAM
+         * bank is still in flight -> copy engine stays 100% saturated with zero stall! */
+        double comp_us = (ds4_m5_is_gdp(il) ? 4000.0 : 3500.0) * ((double)T / 2048.0);
+        uint32_t rb = 0, vb = 0;
+        while ((rb < n_rb || vb < n_vb) && ok) {
+            const bool ram_ready = (rb < n_rb) && (comp_us >= bank_done_us[rb]);
+            const bool h2d_hungry = (enq < n_rb) && (h2d_tail_us <= comp_us + 1800.0);
+            if (rb < n_rb && (vb >= n_vb || ram_ready || h2d_hungry)) {
+                const m5_sbatch *b = &r_batches[rb];
+                ok = ok && ds4_gpu_m5_stream_bank_wait_h2d(b->bank) != 0;
+                ok = ok && ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent,
+                        M5_BANK_UP(b->bank), M5_BANK_DN(b->bank),
+                        M5_BANK_SLOT0(b->bank), l->ffn_up_exps->type, map_g,
+                        b->off_src1, b->off_dst, b->off_bounds, -1,
+                        b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
+                ok = ok && ds4_gpu_m5_stream_bank_mark_comp(b->bank) != 0;
+                if (comp_us < bank_done_us[rb]) comp_us = bank_done_us[rb];
+                comp_us += (double)b->n_rows * 0.50 + (double)b->n_exp * 10.0;
+                rb++;
+                if (ok && enq < n_rb) {
+                    M5_ENQUEUE_RAM_BATCH(enq);
+                    if (h2d_tail_us < comp_us) h2d_tail_us = comp_us;
+                    h2d_tail_us += (double)r_batches[enq].n_exp * 112.0;
+                    bank_done_us[enq] = h2d_tail_us;
+                    enq++;
+                }
+            } else {
+                const m5_sbatch *b = &v_batches[vb++];
+                ok = ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent, g->ssd_up_pool, g->ssd_dn_pool,
+                        0u, l->ffn_up_exps->type, map_g, b->off_src1, b->off_dst, b->off_bounds, b->off_xmap,
+                        b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
+                comp_us += (double)b->n_rows * 0.50 + (double)b->n_exp * 10.0;
+            }
         }
     }
 #undef M5_ENQUEUE_RAM_BATCH

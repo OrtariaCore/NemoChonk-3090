@@ -3931,13 +3931,10 @@ extern "C" int ds4_gpu_m5_moe_batch_up_dn_tensor(
             (int)ff_exp, (int)latent_dim, (int)n_rows, (int)n_experts, (int)ncols_max,
             xmap_ptr, stream) != 0) return 0;
 
-    const uint32_t cnt = n_rows * ff_exp;
-    m5_gpu::sqrelu_kernel<<<(cnt + 255u) / 256u, 256, 0, stream>>>((float *)moe_h->ptr, cnt, clamp_scale);
-
-    if (ds4_mmq_q3_K_moe_precomputed(W_dn, (const float *)moe_h->ptr,
+    if (ds4_mmq_q3_K_moe_precomputed_sqrelu(W_dn, (const float *)moe_h->ptr,
             NULL, dst_dn, bounds, scratch,
             (int)latent_dim, (int)ff_exp, (int)n_rows, (int)n_experts, (int)ncols_max,
-            xmap_ptr, stream) != 0) return 0;
+            xmap_ptr, clamp_scale, stream) != 0) return 0;
 
     return m5_gpu::ok_launch("Mistral 5 moe_batch_up_dn");
 #else

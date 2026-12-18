@@ -1770,7 +1770,9 @@ int ds4_mmq_moe_precomputed_impl(
         int             n_experts,
         int             ncols_max,
         const int32_t * xmap,
-        cudaStream_t    stream) {
+        cudaStream_t    stream,
+        bool            apply_sqrelu = false,
+        float           clamp_scale = 0.0f) {
     if (!W || !X_f32 || !ids_dst || !expert_bounds || !out_f32) return -1;
     if (M <= 0 || K <= 0 || n_rows <= 0 || n_experts <= 0 || (K % 256) != 0) return -1;
 
@@ -1800,11 +1802,19 @@ int ds4_mmq_moe_precomputed_impl(
     const int64_t s11_src = (int64_t)K;
     const int64_t s12_src = (int64_t)K;
     const int64_t s13_src = (int64_t)K * ne_get_rows;
-    quantize_mmq_q8_1_cuda(
-        X_f32, ids_src1, (void *)src1_q8_1.get(),
-        type, /*ne00=*/K, s11_src, s12_src, s13_src,
-        /*ne0=*/ne10_padded, /*ne1=*/ne_get_rows, /*ne2=*/1, /*ne3=*/1,
-        stream);
+    if (apply_sqrelu) {
+        quantize_mmq_q8_1_sqrelu_cuda(
+            X_f32, ids_src1, (void *)src1_q8_1.get(),
+            type, /*ne00=*/K, s11_src, s12_src, s13_src,
+            /*ne0=*/ne10_padded, /*ne1=*/ne_get_rows, /*ne2=*/1, /*ne3=*/1,
+            clamp_scale, stream);
+    } else {
+        quantize_mmq_q8_1_cuda(
+            X_f32, ids_src1, (void *)src1_q8_1.get(),
+            type, /*ne00=*/K, s11_src, s12_src, s13_src,
+            /*ne0=*/ne10_padded, /*ne1=*/ne_get_rows, /*ne2=*/1, /*ne3=*/1,
+            stream);
+    }
 
     const int64_t s1      = (int64_t)M;
     const int64_t s12_mmq = ne10_padded * y_block_size / (y_values_per_block * sizeof(int));
@@ -2651,6 +2661,16 @@ extern "C" int ds4_mmq_q3_K_moe_precomputed(
     return ds4_mmq_moe_precomputed_impl<GGML_TYPE_Q3_K>(
         "ds4_mmq_q3_K_moe_precomputed", W, X, ids_src1, ids_dst, expert_bounds,
         out, M, K, n_rows, n_experts, ncols_max, xmap, stream);
+}
+
+extern "C" int ds4_mmq_q3_K_moe_precomputed_sqrelu(
+        const void * W, const float * X, const int32_t * ids_src1,
+        const int32_t * ids_dst, const int32_t * expert_bounds, float * out,
+        int M, int K, int n_rows, int n_experts, int ncols_max,
+        const int32_t * xmap, float clamp_scale, cudaStream_t stream) {
+    return ds4_mmq_moe_precomputed_impl<GGML_TYPE_Q3_K>(
+        "ds4_mmq_q3_K_moe_precomputed_sqrelu", W, X, ids_src1, ids_dst, expert_bounds,
+        out, M, K, n_rows, n_experts, ncols_max, xmap, stream, true, clamp_scale);
 }
 
 extern "C" int ds4_mmq_mxfp4_moe(
