@@ -271,7 +271,7 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
         if (prompt_text[0] != '\0') {
             ds4_tokens prompt = {0};
             ds4_tokenize_rendered_chat(e, prompt_text, &prompt);
-            if (prompt.len > ctx_size) prompt.len = ctx_size;
+            if (prompt.len >= ctx_size) prompt.len = ctx_size - 1;
             if (max_tokens > 0 && prompt.len > max_tokens - tokens_done)
                 prompt.len = max_tokens - tokens_done;
             if (prompt.len > 0) {
