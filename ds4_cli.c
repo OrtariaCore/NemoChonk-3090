@@ -547,6 +547,19 @@ static void cli_apply_model_sampling_defaults(
 
 /* The prompt (including --inject) predicts the first token at full
  * strength. After N generated tokens the FFN edit is off for this turn. */
+/* DS4_GEN_IDS_FILE=path: append every emitted generated token id (one per line);
+ * used to teacher-force a speculative (MTP) continuation through the reference path. */
+static void cli_gen_ids_note(int token) {
+    static FILE *fp = NULL;
+    static int init = 0;
+    if (!init) {
+        init = 1;
+        const char *p = getenv("DS4_GEN_IDS_FILE");
+        if (p && *p) fp = fopen(p, "w");
+    }
+    if (fp) { fprintf(fp, "%d\n", token); fflush(fp); }
+}
+
 static int eval_generated(ds4_session *s, const cli_config *cfg, int token,
                           int generated, char *err, size_t errlen) {
     const int fade = cfg->gen.steering_fade;
@@ -665,6 +678,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
         } else {
             size_t piece_len = 0;
             ds4_session_note_output(session, token);
+            cli_gen_ids_note(token);
             char *piece = ds4_token_text(engine, token, &piece_len);
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
@@ -702,6 +716,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
             }
             size_t piece_len = 0;
             ds4_session_note_output(session, toks[j]);
+            cli_gen_ids_note(toks[j]);
             char *piece = ds4_token_text(engine, toks[j], &piece_len);
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);

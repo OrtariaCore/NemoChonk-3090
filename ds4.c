@@ -75542,14 +75542,16 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
     static int seg_env = -1;
     if (seg_env < 0) { const char *se = getenv("DS4_M5_SEG_GRAPH"); seg_env = (se && atoi(se) > 0) ? 1 : 0; }
     const bool seg_mode = seg_env && dg_rc != 0 && !try_decode_graph && !has_vision_in_chunk &&
-                          g->ssd_streaming && g->ram_tier && g->tp_world <= 1u && T == 1u && !all_logits &&
+                          g->ssd_streaming && g->ram_tier && g->tp_world <= 1u &&
+                          ((T == 1u && !all_logits) || (T == 2u && all_logits)) &&
                           ds4_gpu_decode_graphs_supported();
     ds4_decode_graph_key seg_key;
     memset(&seg_key, 0, sizeof(seg_key));
     int seg_rc = -1;
     bool seg_skip = false, seg_ok_saved = true;
     uint32_t seg_i = 0;
-    const uint32_t seg_variant = (want_head ? 1u : 0u) | (g->mtp_h ? 2u : 0u) | (argmax_out ? 4u : 0u);
+    const uint32_t seg_variant = (want_head ? 1u : 0u) | (g->mtp_h ? 2u : 0u) | (argmax_out ? 4u : 0u) |
+                                 (T == 2u ? 8u : 0u);
     if (seg_mode) {
         ok = ds4_gpu_tensor_write(g->d_pos0, 0, &pos0, sizeof(uint32_t)) != 0;
         if (!ok) return false;
@@ -75807,7 +75809,7 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
 #undef M5_SEG_END
     if (seg_mode) {
         ds4_gpu_m5_set_decode_pos_tensor(NULL);
-        if (ok && want_head && g->mtp_h) g->mtp_h_rows = 1u;
+        if (ok && want_head && g->mtp_h) g->mtp_h_rows = (all_logits && T >= 2u) ? 2u : 1u;
     }
     if (use_dpos && !seg_mode) {
         ds4_gpu_m5_set_decode_pos_tensor(NULL);
