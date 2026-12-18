@@ -67748,9 +67748,14 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
  * q8 = symmetric INT8 with the same row layout and an amax / 127 scale.
  * FP8 = e4m3 with one FP32 scale per (token, head): an attention row is
  * kv_dim bytes + 4 bytes per 256-wide head, an indexer row dim + 4 bytes.
- * FP32 is bit-identical to the reference.  Defaults: see m5_kv_default(). */
-static int m5_kv_default(void) { return 0; }
-static int m5_idx_fp8_default(void) { return 0; }
+ * FP32 (DS4_M5_KV=f32 DS4_M5_IDX=f32) is bit-identical to the reference.
+ * Defaults: see m5_kv_default(). */
+/* Default FP8 (KV + indexer keys): over 4 long prompts (8K-32K, 512 positions)
+ * vs FP32 it scores top-1 98.0 % / mean KLD 0.0042, inside FP16's 97.3 % /
+ * 0.0074 (unscaled FP16 and per-row INT8 flip a recalled digit that the
+ * per-row-scaled FP8 keeps), for 5.1 KiB/token instead of 22.5. */
+static int m5_kv_default(void) { return 2; }
+static int m5_idx_fp8_default(void) { return 1; }
 static int m5_kv_mode(void) {
     static int mode = -1;
     if (mode < 0) {
