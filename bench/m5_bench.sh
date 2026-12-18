@@ -112,8 +112,6 @@ run_one() {
   local mtp_args=()
   if [ "$mode" = "d2" ]; then
     mtp_args=(--mtp --mtp-draft 2 --mtp-timing)
-  else
-    mtp_args=(--no-mtp)
   fi
 
   local prompt_args=()
