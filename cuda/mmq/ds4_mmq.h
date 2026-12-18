@@ -715,6 +715,10 @@ int ds4_mmq_q3_K_moe(const void *W, const float *X_f32, const int32_t *ids, floa
                      int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
 int ds4_mmq_q3_K_moe_vec(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,
                          int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
+int ds4_mmq_q3_K_moe_vec_exact(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,
+                               int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
+int ds4_mmq_mxfp4_moe_vec_exact(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,
+                                int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
 int ds4_mmq_q3_K_moe_down_sum_vec(const void *W, const float *X_f32, const int32_t *ids,
                                   const float *weights, float *out_f32,
                                   int M, int K, int n_tokens, int n_experts, int n_expert_used,

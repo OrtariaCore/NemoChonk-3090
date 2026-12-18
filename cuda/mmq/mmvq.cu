@@ -422,9 +422,9 @@ static __global__ void mul_mat_vec_q(
     uint32_t channel_y;
     uint32_t sample_dst;
 
-    channel_x  = ncols_dst == 1 && ids ? ids[channel_dst]                     : fastdiv(channel_dst, channel_ratio);
-    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
+    channel_x  = ncols_dst == 1 && ids ? ids[sample_dst * ids_stride + channel_dst] : fastdiv(channel_dst, channel_ratio);
+    channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
 
     // ds4 task #23 (same guard as mul_mat_vec_q_moe): a -1 router id cast to
     // uint32 is a wild weight-channel offset.  Redirect to channel 0 and skip
@@ -432,7 +432,7 @@ static __global__ void mul_mat_vec_q(
     const bool invalid_id = ncols_dst == 1 && ids && (int32_t)channel_x < 0;
     if (invalid_id) channel_x = 0;
 
-    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_x    = (ncols_dst == 1 && ids) ? 0u : fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
     bool use_gate = false;

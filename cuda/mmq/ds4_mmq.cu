@@ -2828,7 +2828,8 @@ int ds4_mmq_moe_vec_impl(
         int             n_tokens,
         int             n_experts,
         int             n_expert_used,
-        cudaStream_t    stream) {
+        cudaStream_t    stream,
+        bool            exact_4warp = false) {
 
     if (!W || !X_f32 || !ids || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -2959,6 +2960,37 @@ int ds4_mmq_moe_vec_impl(
     const int cc      = ggml_cuda_info().devices[dev].cc;
     const int col_cap = get_mmvq_mmid_max_batch(type, ggml_cuda_highest_compiled_arch(cc));
 
+    if (exact_4warp && n_tokens > 1) {
+        /* Single batched launch of the 4-warp ncols_dst=1 kernel over grid.z = n_tokens:
+         * bit-identical K-reduction order to T=1 decode, with full GPU parallelism. */
+        mul_mat_vec_q_switch_type(
+            /*vx=*/W, /*type_x=*/type,
+            /*vy=*/(const void *)src1_q8_1_ptr,
+            /*ids=*/ids, /*fusion=*/fusion,
+            /*dst=*/out_f32,
+            /*ncols_x=*/K, /*nrows_x=*/M, /*ncols_dst=*/1,
+            /*stride_row_x=*/(int)s01_row,
+            /*stride_col_y=*/(int)s12_y,
+            /*stride_col_dst=*/(int)s2_dst,
+            /*nchannels_x=*/n_experts,
+            /*nchannels_y=*/1,
+            /*nchannels_dst=*/n_expert_used,
+            /*stride_channel_x=*/(int)s02_chan,
+            /*stride_channel_y=*/(int)s11_y,
+            /*stride_channel_dst=*/(int)s1_dst,
+            /*nsamples_x=*/1, /*nsamples_dst=*/n_tokens,
+            /*stride_sample_x=*/0,
+            /*stride_sample_y=*/(int)s12_y,
+            /*stride_sample_dst=*/(int)s2_dst,
+            /*ids_stride=*/ids_stride, stream);
+
+        err = cudaGetLastError();
+        if (err != cudaSuccess) {
+            fprintf(stderr, "%s: exact 4-warp mul_mat_vec_q_switch_type failed: %s\n",
+                    tag, cudaGetErrorString(err));
+            return -3;
+        }
+    } else {
     for (int c0 = 0; c0 < n_tokens; c0 += col_cap) {
         const int ncols = (n_tokens - c0 < col_cap) ? (n_tokens - c0) : col_cap;
         mul_mat_vec_q_switch_type(
@@ -2986,6 +3018,7 @@ int ds4_mmq_moe_vec_impl(
                     tag, cudaGetErrorString(err), c0, c0 + ncols - 1, col_cap);
             return -3;
         }
+    }
     }
 
     if constexpr (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_MXFP4) {
@@ -3384,7 +3417,8 @@ int ds4_mmq_moe_pair_raw_vec_impl(
         int             n_tokens,
         int             n_experts,
         int             n_expert_used,
-        cudaStream_t    stream) {
+        cudaStream_t    stream,
+        bool            exact_4warp = false) {
 
     if (!W_a || !W_b || !X_f32 || !ids || !out_a || !out_b) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -3529,7 +3563,8 @@ int ds4_mmq_moe_pair_vec_impl(
         int             K,
         int             n_experts,
         int             n_expert_used,
-        cudaStream_t    stream) {
+        cudaStream_t    stream,
+        bool            exact_4warp = false) {
 
     if (!W_a || !W_b || !X_f32 || !ids || !out_silu) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -4173,7 +4208,8 @@ int ds4_mmq_moe_down_sum6_vec_impl(
         int             n_tokens,
         int             n_experts,
         int             n_expert_used,
-        cudaStream_t    stream) {
+        cudaStream_t    stream,
+        bool            exact_4warp = false) {
 
     if (!W || !X_f32 || !ids || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -4349,7 +4385,8 @@ static int ds4_mmq_moe_down_sum_vec_impl(
         int             n_tokens,
         int             n_experts,
         int             n_expert_used,
-        cudaStream_t    stream) {
+        cudaStream_t    stream,
+        bool            exact_4warp = false) {
 
     if (!W || !X_f32 || !ids || !out_f32) {
         fprintf(stderr, "%s: null pointer\n", tag);
@@ -4878,6 +4915,15 @@ extern "C" int ds4_mmq_q3_K_moe_vec(
         n_tokens, n_experts, n_expert_used, stream);
 }
 
+extern "C" int ds4_mmq_q3_K_moe_vec_exact(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        cudaStream_t stream) {
+    return ds4_mmq_moe_vec_impl<GGML_TYPE_Q3_K>(
+        "ds4_mmq_q3_K_moe_vec_exact", W, X, ids, out, M, K,
+        n_tokens, n_experts, n_expert_used, stream, /*exact_4warp=*/true);
+}
+
 extern "C" int ds4_mmq_mxfp4_moe_vec(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
@@ -4885,6 +4931,15 @@ extern "C" int ds4_mmq_mxfp4_moe_vec(
     return ds4_mmq_moe_vec_impl<GGML_TYPE_MXFP4>(
         "ds4_mmq_mxfp4_moe_vec", W, X, ids, out, M, K,
         n_tokens, n_experts, n_expert_used, stream);
+}
+
+extern "C" int ds4_mmq_mxfp4_moe_vec_exact(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        cudaStream_t stream) {
+    return ds4_mmq_moe_vec_impl<GGML_TYPE_MXFP4>(
+        "ds4_mmq_mxfp4_moe_vec_exact", W, X, ids, out, M, K,
+        n_tokens, n_experts, n_expert_used, stream, /*exact_4warp=*/true);
 }
 
 // M1-Inc2b: exact inverse of the weight-server repack

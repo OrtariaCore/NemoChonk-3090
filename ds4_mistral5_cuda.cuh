@@ -1749,6 +1749,7 @@ static uint32_t m5_snap_rows(uint32_t n_tokens) {
 
 extern "C" void ds4_gpu_m5_set_verify_mode(int exact, uint32_t snap_steps) {
     m5_gpu::g_m5_exact = exact ? 1 : 0;
+    g_m5_exact_cuda = m5_gpu::g_m5_exact;
     m5_gpu::g_m5_snap_steps = snap_steps ? snap_steps : 1u;
 }
 
@@ -2010,10 +2011,11 @@ typedef int (*m5_mmq_moe_fn)(const void *, const float *, const int32_t *, float
                              int, int, int, int, int, cudaStream_t);
 typedef int (*m5_mmq_down_sum_fn)(const void *, const float *, const int32_t *, const float *, float *,
                                   int, int, int, int, int, cudaStream_t);
-static bool m5_mmq_entries(uint32_t type, m5_mmq_moe_fn *vec, m5_mmq_moe_fn *mmq, m5_mmq_down_sum_fn *down_sum) {
+static bool m5_mmq_entries(uint32_t type, m5_mmq_moe_fn *vec, m5_mmq_moe_fn *vec_exact,
+                           m5_mmq_moe_fn *mmq, m5_mmq_down_sum_fn *down_sum) {
     switch (type) {
-    case 39u: *vec = ds4_mmq_mxfp4_moe_vec; *mmq = ds4_mmq_mxfp4_moe; *down_sum = ds4_mmq_mxfp4_moe_down_sum_vec; return true;
-    case 11u: *vec = ds4_mmq_q3_K_moe_vec; *mmq = ds4_mmq_q3_K_moe; *down_sum = ds4_mmq_q3_K_moe_down_sum_vec; return true;
+    case 39u: *vec = ds4_mmq_mxfp4_moe_vec; *vec_exact = ds4_mmq_mxfp4_moe_vec_exact; *mmq = ds4_mmq_mxfp4_moe; *down_sum = ds4_mmq_mxfp4_moe_down_sum_vec; return true;
+    case 11u: *vec = ds4_mmq_q3_K_moe_vec; *vec_exact = ds4_mmq_q3_K_moe_vec_exact; *mmq = ds4_mmq_q3_K_moe; *down_sum = ds4_mmq_q3_K_moe_down_sum_vec; return true;
     default: return false;
     }
 }
@@ -2033,21 +2035,16 @@ static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, uint32_t type = 39u) {
-    m5_mmq_moe_fn vec_fn, mmq_fn; m5_mmq_down_sum_fn ds_fn;
-    if (!m5_mmq_entries(type, &vec_fn, &mmq_fn, &ds_fn)) return 0;
+    m5_mmq_moe_fn vec_fn, vec_exact_fn, mmq_fn; m5_mmq_down_sum_fn ds_fn;
+    if (!m5_mmq_entries(type, &vec_fn, &vec_exact_fn, &mmq_fn, &ds_fn)) return 0;
     if ((latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     int rc = -1;
     if (n_tokens > 1u && n_tokens <= 8u && m5_gpu::g_m5_exact) {
-        /* ncols_dst > 1 switches mmvq to the one-warp-per-token MoE kernel, whose
-         * K-reduction order differs from the 4-warp ncols_dst == 1 kernel of the T=1
-         * decode. Exact verify runs each token through the decode kernel instead. */
-        rc = 0;
-        for (uint32_t t = 0; t < n_tokens && rc == 0; t++) {
-            rc = vec_fn(W, latent + (uint64_t)t * latent_dim, ids + (uint64_t)t * top_k,
-                        h_out + (uint64_t)t * top_k * ff_exp,
-                        (int)ff_exp, (int)latent_dim, 1, (int)n_experts, (int)top_k, stream);
-        }
+        /* Single batched launch of the 4-warp ncols_dst == 1 kernel across grid.z = n_tokens:
+         * bit-identical K-reduction order to T=1 decode, without serial per-token launches. */
+        rc = vec_exact_fn(W, latent, ids, h_out,
+                (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     } else if (n_tokens <= 8u) {
         rc = vec_fn(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
@@ -2065,8 +2062,8 @@ static int m5_try_mxfp4_mmq_down(
         float *out, const float *h_in, const int32_t *ids, const float *top_w, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t ff_exp, uint32_t latent_dim, uint32_t type = 39u) {
-    m5_mmq_moe_fn vec_fn, mmq_fn; m5_mmq_down_sum_fn ds_fn;
-    if (!m5_mmq_entries(type, &vec_fn, &mmq_fn, &ds_fn)) return 0;
+    m5_mmq_moe_fn vec_fn, vec_exact_fn, mmq_fn; m5_mmq_down_sum_fn ds_fn;
+    if (!m5_mmq_entries(type, &vec_fn, &vec_exact_fn, &mmq_fn, &ds_fn)) return 0;
     if ((ff_exp % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);

@@ -18103,6 +18103,8 @@ extern "C" int ds4_gpu_matmul_bf16_weights_tensor(ds4_gpu_tensor *out, const ds4
     return cuda_ok(cudaGetLastError(), "BF16 router matvec");
 }
 
+static int g_m5_exact_cuda = 0;
+
 extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
     if (!out || !x || !model_map || in_dim == 0 || out_dim == 0 || n_tok == 0) return 0;
     if (weight_offset > model_size || out_dim > UINT64_MAX / in_dim) return 0;
@@ -18116,7 +18118,7 @@ extern "C" int ds4_gpu_matmul_f32_tensor(ds4_gpu_tensor *out, const void *model_
     const char *wptr = cuda_resolve_weight_ptr(model_map, weight_offset, weight_bytes, logical_tier, "f32");
     if (!wptr) return 0;
     const float *w = (const float *)wptr;
-    if (g_cublas_ready && n_tok > 2) {
+    if (g_cublas_ready && n_tok > 2 && !g_m5_exact_cuda) {
         const float alpha = 1.0f;
         const float beta = 0.0f;
         cublasStatus_t st = cublasSgemm(cuda_cublas_for_tier(logical_tier),

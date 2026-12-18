@@ -74394,12 +74394,13 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     const uint64_t out_dim = w->ndim >= 2 ? w->dim[1] : 1u;
     int rc = 0;
     const bool need_exact_rows = g_m5_exact_host && (
-        (T > 2u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_F16)) ||
+        (T > 2u && w->type == DS4_TENSOR_F16) ||
         (T > 1u && (w->type == DS4_TENSOR_Q4_K || w->type == DS4_TENSOR_Q4_0)) ||
         (T > 1u && w->type == DS4_TENSOR_Q8_0 && ((in_dim % 256u) != 0u || T > 4u)));
     if (need_exact_rows) {
         /* Keep T=1 reduction order when batched path would switch kernels (cuBLAS for
-         * F32/F16 T>2, MMQ stream-k for Q4_K/Q4_0, non-256/T>4 Q8_0). */
+         * F16 T>2, MMQ stream-k for Q4_K/Q4_0, non-256/T>4 Q8_0; F32 bypasses cuBLAS
+         * directly in ds4_gpu_matmul_f32_tensor). */
         bool ok = true;
         for (uint32_t t = 0; t < T && ok; t++) {
             ds4_gpu_tensor *xv = ds4_gpu_tensor_view(x, (uint64_t)t * in_dim * sizeof(float), in_dim * sizeof(float));
@@ -76033,24 +76034,80 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
         }
     }
 
-    ds4_gpu_tensor *h_view = h_src ? ds4_gpu_tensor_view(h_src, 0, (uint64_t)E * sizeof(float))
-                                   : ds4_gpu_tensor_view(g->mtp_h, (uint64_t)h_row * E * sizeof(float), (uint64_t)E * sizeof(float));
+    static int mtp_seg_env = -1;
+    if (mtp_seg_env < 0) {
+        const char *se = getenv("DS4_M5_SEG_GRAPH");
+        const char *me = getenv("DS4_M5_MTP_NO_SEG");
+        mtp_seg_env = (se && atoi(se) > 0 && !me) ? 1 : 0;
+    }
+    const bool mtp_seg_mode = mtp_seg_env && dg_rc != 0 && !try_mtp_graph &&
+                              g->ssd_streaming && g->ram_tier && g->tp_world <= 1u &&
+                              (!w->m5_mtp_attn_q || has_mtp_attn) && g->mtp_hd != NULL &&
+                              ds4_gpu_decode_graphs_supported();
+    ds4_decode_graph_key seg_key;
+    memset(&seg_key, 0, sizeof(seg_key));
+    int seg_rc = -1;
+    bool seg_skip = false, seg_ok_saved = true;
+    uint32_t seg_i = 0;
+    const uint32_t seg_variant = (want_head ? 1u : 0u) | (argmax_out ? 2u : 0u) |
+                                 (save_hd ? 4u : 0u) | (w->m5_mtp_gate_inp ? 8u : 0u);
+    if (mtp_seg_mode && has_mtp_attn) {
+        if (!ds4_gpu_tensor_write(g->d_pos0, 0, &g->mtp_pos, sizeof(uint32_t))) return false;
+    }
+#define MTP_SEG_BEGIN() do { \
+        if (mtp_seg_mode && ok) { \
+            memset(&seg_key, 0, sizeof(seg_key)); \
+            seg_key.il = 60u + seg_i++; seg_key.island = 0u; seg_key.variant = seg_variant; \
+            seg_key.cur_hc = g->mtp_hd; seg_key.after_attn_hc = g->mtp_logits; \
+            seg_key.after_ffn_hc = g->d_pos0; seg_key.attn_norm = g->ssd_slots_gpu; \
+            seg_rc = seg_key.il < 64u ? ds4_gpu_decode_graph_begin(&seg_key) : -1; \
+            if (seg_rc == 1) { seg_skip = true; seg_ok_saved = ok; ok = false; } \
+        } \
+    } while (0)
+#define MTP_SEG_END() do { \
+        if (mtp_seg_mode) { \
+            if (seg_skip) { ok = seg_ok_saved; seg_skip = false; } \
+            else if (seg_rc == 0) { \
+                if (!ok) ds4_gpu_decode_graph_abort(&seg_key); \
+                else if (ds4_gpu_decode_graph_end(&seg_key) != 0) { \
+                    fprintf(stderr, "ds4: m5 mtp segment graph capture failed (seg %u)\n", seg_key.il); \
+                    ok = false; \
+                } \
+            } \
+            seg_rc = -1; \
+        } \
+    } while (0)
+
+    ds4_gpu_tensor *h_view = (mtp_seg_mode || h_src)
+        ? ds4_gpu_tensor_view(h_src ? h_src : g->mtp_hd, 0, (uint64_t)E * sizeof(float))
+        : ds4_gpu_tensor_view(g->mtp_h, (uint64_t)h_row * E * sizeof(float), (uint64_t)E * sizeof(float));
     if (!h_view) {
         if (dg_rc == 0) ds4_gpu_decode_graph_abort(&dg_key);
         return false;
     }
 
-    const bool use_dpos = (dg_rc == 0);
+    const bool use_dpos = (dg_rc == 0) || mtp_seg_mode;
     if (use_dpos && has_mtp_attn) ds4_gpu_m5_set_decode_pos_tensor(g->d_pos0);
 
     bool in_cmd = false;
-    if (!use_dpos) {
-        if (!ds4_gpu_begin_commands()) { ds4_gpu_tensor_free(h_view); return false; }
+    if (dg_rc != 0) {
+        if (!ds4_gpu_begin_commands()) {
+            if (use_dpos && has_mtp_attn) ds4_gpu_m5_set_decode_pos_tensor(NULL);
+            ds4_gpu_tensor_free(h_view);
+            return false;
+        }
         in_cmd = true;
     }
 
-    bool ok = ds4_gpu_m5_embed_replicate_tensor(g->mtp_e_raw, g->token_ids, m->map, m->size,
-                  w->token_embd->abs_offset, w->token_embd->type, 1, E, V, 1) != 0;
+    bool ok = true;
+    if (mtp_seg_mode && !h_src) {
+        ok = ds4_gpu_tensor_copy(g->mtp_hd, 0, g->mtp_h, (uint64_t)h_row * E * sizeof(float),
+                                 (uint64_t)E * sizeof(float)) != 0;
+    }
+
+    MTP_SEG_BEGIN();
+    ok = ok && ds4_gpu_m5_embed_replicate_tensor(g->mtp_e_raw, g->token_ids, m->map, m->size,
+                   w->token_embd->abs_offset, w->token_embd->type, 1, E, V, 1) != 0;
     ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->mtp_cat, g->mtp_e_raw, m->map, m->size,
                   w->m5_mtp_enorm->abs_offset, 1, E, 0, DS4_RMS_EPS);
     ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->mtp_cat, h_view, m->map, m->size,
@@ -76101,16 +76158,17 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
         }
     }
 
-    if (ok && want_head) {
+    if ((ok || seg_skip) && want_head) {
         ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->mtp_xn, g->mtp_x, m->map, m->size,
                       w->m5_mtp_ffn_norm->abs_offset, 1, E, 0, DS4_RMS_EPS);
-        if (ok && w->m5_mtp_gate_inp) {
+        if ((ok || seg_skip) && w->m5_mtp_gate_inp) {
             const ds4_gpu_tensor *r_in = w->m5_mtp_moe_sc_norm ? g->rx : g->mtp_xn;
             ok = ok && m5_graph_dense_mm(g->router_logits, m, w->m5_mtp_gate_inp, r_in, 1);
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
                           m->map, m->size, w->m5_mtp_exp_probs_b->abs_offset, 1, NE, K,
                           g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             ok = ok && m5_graph_dense_mm(g->latent, m, w->m5_mtp_moe_down_proj, r_in, 1);
+            MTP_SEG_END();
             if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
                 ok = ds4_gpu_end_commands() != 0;
@@ -76118,7 +76176,7 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
                 g->ssd_wait_ms += (m5_now_ms() - tw0);
                 if (ok) {
                     const size_t idx_bytes = (size_t)K * sizeof(int32_t);
-                    if (g->ssd_direct_ptr) {
+                    if (g->ssd_direct_ptr && !mtp_seg_mode) {
                         const void *src = ds4_gpu_tensor_contents(g->top_idx);
                         if (!src) ok = false;
                         else memcpy(g->ssd_top_idx_host, src, idx_bytes);
@@ -76131,6 +76189,7 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
                     in_cmd = ok;
                 }
             }
+            MTP_SEG_BEGIN();
             /* Shared expert runs while CPU prepares SSD slots for MTP MoE */
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, w->m5_mtp_up_shexp, g->mtp_xn, 1);
             ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, FE, g_ds4_m5.sqrelu_clamp);
@@ -76139,11 +76198,15 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
 #ifdef __APPLE__
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
-                ds4_layer_weights mtp_l;
-                memset(&mtp_l, 0, sizeof(mtp_l));
-                mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
-                mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
-                ok = ok && m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1);
+                MTP_SEG_END();
+                if (ok) {
+                    ds4_layer_weights mtp_l;
+                    memset(&mtp_l, 0, sizeof(mtp_l));
+                    mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
+                    mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
+                    ok = m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1);
+                }
+                MTP_SEG_BEGIN();
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                               g->ssd_slots_gpu, g->ssd_up_pool, w->m5_mtp_up_exps->type,
                               1, g->ssd_n_slots, K, LD, FE, g_ds4_m5.sqrelu_clamp);
@@ -76184,8 +76247,14 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
         }
     }
 
-    if (use_dpos) {
+    MTP_SEG_END();
+#undef MTP_SEG_BEGIN
+#undef MTP_SEG_END
+    if (mtp_seg_mode && has_mtp_attn) {
         ds4_gpu_m5_set_decode_pos_tensor(NULL);
+    }
+    if (dg_rc == 0) {
+        if (has_mtp_attn) ds4_gpu_m5_set_decode_pos_tensor(NULL);
         if (!ok) {
             ds4_gpu_decode_graph_abort(&dg_key);
         } else if (ds4_gpu_decode_graph_end(&dg_key) != 0) {
