@@ -24,6 +24,7 @@ import json
 import math
 import os
 import random
+import re
 import struct
 import sys
 
@@ -841,9 +842,15 @@ def convert_checkpoint(
     tokenizer_path: str | None = None,
     n_threads: int = 16,
     expert_down_qtype: int | None = None,
+    dense_q8_pattern: str | None = None,
 ) -> None:
     if expert_down_qtype is None:
         expert_down_qtype = expert_qtype
+    # Selective dense precision: dense projections (tensors that would get
+    # dense_qtype) whose GGUF name matches this regex are written as Q8_0
+    # instead. Norms / routers / other F32 tensors are never touched.
+    dense_q8_re = re.compile(dense_q8_pattern) if dense_q8_pattern else None
+    n_dense_q8 = 0
     cfg = parse_checkpoint_config(src_dir)
     store = SafetensorsStore(src_dir)
     ql = QuantsLib(lib_path)
@@ -868,6 +875,10 @@ def convert_checkpoint(
         fail(f"None of candidate keys found: {candidates}")
 
     def plan_dense(gguf_name: str, src_key: str, qtype: int, expect_shape_gguf: tuple[int, ...]) -> None:
+        nonlocal n_dense_q8
+        if dense_q8_re is not None and qtype == dense_qtype and dense_q8_re.search(gguf_name):
+            qtype = QTYPE_Q8_0
+            n_dense_q8 += 1
         info = store.info(src_key)
         gguf_shape = tuple(reversed(info["shape"]))
         if gguf_shape != expect_shape_gguf:
@@ -1029,6 +1040,9 @@ def convert_checkpoint(
         plan_dense("mtp.ffn_up.weight", "mtp.ffn_up.weight", dense_qtype, (E, FD))
         plan_dense("mtp.ffn_down.weight", "mtp.ffn_down.weight", dense_qtype, (FD, E))
         plan_dense("mtp.shared_head_norm.weight", "mtp.shared_head_norm.weight", QTYPE_F32, (E,))
+
+    if dense_q8_re is not None:
+        print(f"--dense-q8-pattern: {n_dense_q8} dense tensors promoted to Q8_0", flush=True)
 
     # Stream all routed expert stacks at the tail of the GGUF (one expert at a time)
     for exp_idx, (gguf_name, lp, wname, in_d, out_d) in enumerate(deferred_experts):
@@ -1905,6 +1919,12 @@ def main() -> None:
         choices=sorted(QTYPE_BY_NAME.keys()),
         help="Quantization for routed expert down projections (w2) on every MoE layer (default: same as --expert-quant)",
     )
+    ap.add_argument(
+        "--dense-q8-pattern",
+        default=None,
+        help="Regex (re.search on the GGUF tensor name): dense projections that match are written as Q8_0 "
+        "instead of --quant; everything else keeps --quant (e.g. --quant q4_k with attention/MoE projections in Q8_0)",
+    )
     ap.add_argument("--bias-space", default="score", choices=["score", "logit"], help="Router bias space for --synthetic-mini")
     ap.add_argument("--with-dsa", action="store_true", help="Include DSA indexer tensors in --synthetic-mini")
     ap.add_argument("--with-mtp", action="store_true", help="Include embedded dense-FFN MTP predictor tensors in --synthetic-mini")
@@ -1922,6 +1942,15 @@ def main() -> None:
     expert_down_qtype = QTYPE_BY_NAME[args.expert_down_quant] if args.expert_down_quant else expert_qtype
     if args.expert_down_quant and not args.src:
         ap.error("--expert-down-quant is only supported for --src checkpoint conversion")
+    if args.dense_q8_pattern:
+        if not args.src or args.vision_only:
+            ap.error("--dense-q8-pattern is only supported for --src checkpoint conversion")
+        if dense_qtype not in (QTYPE_Q4_K, QTYPE_Q8_0):
+            ap.error("--dense-q8-pattern requires --quant q4_k or q8_0 (only Q4_K/Q8_0 dense kernels are fast in mistral5)")
+        try:
+            re.compile(args.dense_q8_pattern)
+        except re.error as exc:
+            ap.error(f"--dense-q8-pattern: invalid regex: {exc}")
 
     if args.synthetic_vision:
         build_synthetic_vision(args.out, proj_dim=128, qtype=dense_qtype, seed=args.seed, lib_path=args.quants_lib)
@@ -1951,6 +1980,7 @@ def main() -> None:
             tokenizer_path=args.tokenizer,
             n_threads=args.threads,
             expert_down_qtype=expert_down_qtype,
+            dense_q8_pattern=args.dense_q8_pattern,
         )
         if args.vision_out:
             convert_vision_checkpoint(args.src, args.vision_out, dense_qtype, args.quants_lib, n_threads=args.threads)
