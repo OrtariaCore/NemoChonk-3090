@@ -55338,6 +55338,10 @@ int ds4_gpu_m5_dense_gemv_tensor(
                        MTLSizeMake((out_dim + 3u) / 4u, n_tokens, 1), MTLSizeMake(32, 4, 1));
 }
 
+void ds4_gpu_m5_set_verify_mode(int exact, uint32_t snap_steps) {
+    (void)exact; (void)snap_steps;
+}
+
 void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0) {
     (void)d_pos0;
 }

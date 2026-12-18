@@ -34,6 +34,12 @@ static bool has_bytes(const ds4_gpu_tensor *t, uint64_t bytes) {
 }
 
 static const uint32_t *g_m5_d_pos0 = NULL;
+/* MTP verify pass (T = 1 + drafts <= 4): g_m5_exact routes every token-batched op
+ * through kernels whose per-row arithmetic is identical to the T=1 decode
+ * (bit-exact speculative decoding); g_m5_snap_steps = number of leading tokens
+ * whose post-step GDP/conv state is snapshotted (slot t at snap + t * slot_size). */
+static int g_m5_exact = 0;
+static uint32_t g_m5_snap_steps = 1u;
 
 __device__ __constant__ float m5_mxfp4_lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -266,7 +272,7 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
 
 /* 7. Causal depthwise conv1d + SiLU with rolling history */
 __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0, const float *x,
-        const float *cw, uint32_t T, uint32_t C, uint32_t K) {
+        const float *cw, uint32_t T, uint32_t C, uint32_t K, uint32_t snap_steps) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const uint32_t ht = K > 1u ? K - 1u : 0u;
@@ -281,8 +287,9 @@ __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0,
         out[(uint64_t)t * C + c] = siluf(acc);
         for (uint32_t j = 0; j + 1u < ht; j++) hbuf[j] = hbuf[j + 1u];
         if (ht > 0) hbuf[ht - 1u] = cur;
-        if (t == 0u && hist_snap_t0) {
-            for (uint32_t j = 0; j < ht; j++) hist_snap_t0[(uint64_t)j * C + c] = hbuf[j];
+        if (t < snap_steps && hist_snap_t0) {
+            float *hs = hist_snap_t0 + (uint64_t)t * ht * C;
+            for (uint32_t j = 0; j < ht; j++) hs[(uint64_t)j * C + c] = hbuf[j];
         }
     }
     for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = hbuf[j];
@@ -296,7 +303,7 @@ __global__ void gdp_scan_kernel(float *o_out, float *S_buf, float *S_snap_t0,
         const float *dec_raw, const float *beta_raw,
         const float *a_log, const float *dt_bias,
         uint32_t T, uint32_t qk_heads, uint32_t v_heads,
-        uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb) {
+        uint32_t qk_d, uint32_t v_d, uint32_t nh, float decay_lb, uint32_t snap_steps) {
     const uint32_t hv = blockIdx.x;
     const uint32_t dv = threadIdx.x;
     if (hv >= v_heads || dv >= v_d) return;
@@ -362,8 +369,8 @@ __global__ void gdp_scan_kernel(float *o_out, float *S_buf, float *S_snap_t0,
         float acc = 0.0f;
         for (uint32_t dk = 0; dk < qk_d; dk++) acc += s_col[dk] * q_sh[dk];
         o_out[((uint64_t)t * v_dim) + (uint64_t)hv * v_d + dv] = acc;
-        if (t == 0u && S_snap_t0) {
-            float *Ssnap = S_snap_t0 + (uint64_t)hv * qk_d * v_d;
+        if (t < snap_steps && S_snap_t0) {
+            float *Ssnap = S_snap_t0 + (uint64_t)t * v_heads * qk_d * v_d + (uint64_t)hv * qk_d * v_d;
             for (uint32_t dk = 0; dk < qk_d; dk++) {
                 Ssnap[(uint64_t)dk * v_d + dv] = s_col[dk];
             }
@@ -1733,6 +1740,18 @@ extern "C" int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float
     return m5_gpu::ok_launch("Mistral 5 sqrelu");
 }
 
+/* Snapshot slots written by a verify pass of n_tokens: tokens [0, snap_steps) (never the last). */
+static uint32_t m5_snap_rows(uint32_t n_tokens) {
+    uint32_t s = m5_gpu::g_m5_snap_steps ? m5_gpu::g_m5_snap_steps : 1u;
+    if (n_tokens > 1u && s > n_tokens - 1u) s = n_tokens - 1u;
+    return s;
+}
+
+extern "C" void ds4_gpu_m5_set_verify_mode(int exact, uint32_t snap_steps) {
+    m5_gpu::g_m5_exact = exact ? 1 : 0;
+    m5_gpu::g_m5_snap_steps = snap_steps ? snap_steps : 1u;
+}
+
 extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
         const ds4_gpu_tensor *x,
@@ -1743,13 +1762,13 @@ extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * channels * sizeof(float)) ||
         !m5_gpu::has_bytes(x, (uint64_t)n_tokens * channels * sizeof(float)) ||
         !m5_gpu::has_bytes(hist, (uint64_t)ht * channels * sizeof(float)) ||
-        (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)ht * channels * sizeof(float)))) return 0;
+        (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)m5_snap_rows(n_tokens) * ht * channels * sizeof(float)))) return 0;
     const float *cw = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float));
     if (!cw) return 0;
     m5_gpu::conv1d_silu_kernel<<<(channels + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
         (float *)out->ptr, (float *)hist->ptr,
         hist_snap_t0 ? (float *)hist_snap_t0->ptr : NULL,
-        (const float *)x->ptr, cw, n_tokens, channels, conv_k);
+        (const float *)x->ptr, cw, n_tokens, channels, conv_k, m5_snap_rows(n_tokens));
     return m5_gpu::ok_launch("Mistral 5 conv1d_silu");
 }
 
@@ -1767,13 +1786,14 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!al || !db) return 0;
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
-        (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
+        (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)m5_snap_rows(n_tokens) * v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
     m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, cuda_decode_stream()>>>(
         (float *)o_out->ptr, (float *)S_buf->ptr,
         S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
         (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr,
         (const float *)dec_raw->ptr, (const float *)beta_raw->ptr, al, db,
-        n_tokens, qk_heads, v_heads, qk_head_dim, v_head_dim, num_householder, decay_lower_bound);
+        n_tokens, qk_heads, v_heads, qk_head_dim, v_head_dim, num_householder, decay_lower_bound,
+        m5_snap_rows(n_tokens));
     return m5_gpu::ok_launch("Mistral 5 gdp_scan");
 }
 
@@ -1844,7 +1864,7 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         const float *wi_p = (const float *)wi->ptr + (uint64_t)t0 * idx_heads;
         int32_t *sel_p = (int32_t *)sel->ptr + (uint64_t)t0 * top_k;
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : (p0 + nt);
-        if (!dsa_old && idx_heads == 4u && idx_head_dim == 128u && nt >= 4u) {
+        if (!dsa_old && idx_heads == 4u && idx_head_dim == 128u && nt >= 4u && !m5_gpu::g_m5_exact) {
             uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
             if (tb > 1024u) tb = 1024u;
             const dim3 g8(tb ? tb : 1u, (nt + M5_DSA_TT - 1u) / M5_DSA_TT);
@@ -1894,14 +1914,19 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     if (dec_off < 0) dec_off = getenv("DS4_M5_ATTN_DEC_OLD") != NULL;
     static float *dec_scr = NULL;
     static int32_t *dec_pos = NULL;
-    if (!use_old && !dec_off && sel && n_tokens <= 2u && head_dim == 256u &&
+    /* v2 scratch holds 2 * M5_ATTN_DEC_MAX floats per (token, head): T <= 2 only. */
+    static int dec_v2_env = -1;
+    if (dec_v2_env < 0) dec_v2_env = getenv("DS4_M5_ATTN_DEC_V2") != NULL;
+    const uint32_t dec_max_t = (m5_gpu::g_m5_exact && !dec_v2_env) ? 4u : 2u;
+    if (!use_old && !dec_off && sel && n_tokens <= dec_max_t && head_dim == 256u &&
         dsa_top_k <= M5_ATTN_DEC_MAX && n_heads <= 64u && (n_heads % n_kv_heads) == 0) {
         if (!dec_scr) {
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(cuda_decode_stream(), &cs) == cudaSuccess &&
                 cs == cudaStreamCaptureStatusNone) {
-                if (cudaMalloc((void **)&dec_scr, (size_t)2u * 64u * 2u * M5_ATTN_DEC_MAX * sizeof(float)) != cudaSuccess ||
-                    cudaMalloc((void **)&dec_pos, (size_t)2u * 64u * M5_ATTN_DEC_MAX * sizeof(int32_t)) != cudaSuccess) {
+                /* 4 tokens x 64 heads: T=2 decode/verify and the exact T<=4 MTP verify pass. */
+                if (cudaMalloc((void **)&dec_scr, (size_t)4u * 64u * M5_ATTN_DEC_MAX * sizeof(float)) != cudaSuccess ||
+                    cudaMalloc((void **)&dec_pos, (size_t)4u * 64u * M5_ATTN_DEC_MAX * sizeof(int32_t)) != cudaSuccess) {
                     (void)cudaGetLastError();
                     dec_off = 1;
                 }
@@ -2013,7 +2038,17 @@ static int m5_try_mxfp4_mmq_up(
     if ((latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
     int rc = -1;
-    if (n_tokens <= 8u) {
+    if (n_tokens > 1u && n_tokens <= 8u && m5_gpu::g_m5_exact) {
+        /* ncols_dst > 1 switches mmvq to the one-warp-per-token MoE kernel, whose
+         * K-reduction order differs from the 4-warp ncols_dst == 1 kernel of the T=1
+         * decode. Exact verify runs each token through the decode kernel instead. */
+        rc = 0;
+        for (uint32_t t = 0; t < n_tokens && rc == 0; t++) {
+            rc = vec_fn(W, latent + (uint64_t)t * latent_dim, ids + (uint64_t)t * top_k,
+                        h_out + (uint64_t)t * top_k * ff_exp,
+                        (int)ff_exp, (int)latent_dim, 1, (int)n_experts, (int)top_k, stream);
+        }
+    } else if (n_tokens <= 8u) {
         rc = vec_fn(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     } else if (g_network_tp_rank < 0) {

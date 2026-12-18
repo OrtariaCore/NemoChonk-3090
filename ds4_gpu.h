@@ -4007,6 +4007,9 @@ int ds4_gpu_m5_dense_gemv_tensor(
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim);
 void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0);
+/* MTP verify pass: exact != 0 forces per-row kernels bit-identical to the T=1 decode;
+ * snap_steps = leading tokens whose post-step GDP/conv state is snapshotted (CUDA; Metal: 1). */
+void ds4_gpu_m5_set_verify_mode(int exact, uint32_t snap_steps);
 
 /* Filter top-K expert indices/weights to a contiguous TP shard [exp_first, exp_first + exp_count).
  * Owned experts are remapped to local index [0, exp_count); non-owned experts become -1 / 0.0f. */
