@@ -3962,10 +3962,19 @@ int ds4_gpu_m5_gdp_gated_rms_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *o, const ds4_gpu_tensor *gate,
         const void *model_map, uint64_t model_size, uint64_t norm_offset,
         uint32_t n_tokens, uint32_t n_groups, uint32_t group_size, float eps);
+/* KV precision for the Mistral 5 attention caches: kv_mode 0 = FP32, 1 = FP16,
+ * 2 = FP8 e4m3 rows (kv_dim bytes + one FP32 scale per head); idx_fp8 = DSA
+ * indexer keys as FP8 rows (dim bytes + FP32 scale). Must be set before use. */
+void ds4_gpu_m5_set_kv_mode(int kv_mode, int idx_fp8);
 int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
         uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0);
+/* LayerNorm(+bias) of the DSA indexer keys into idx_k rows (FP32 or FP8). */
+int ds4_gpu_m5_idx_key_store_tensor(
+        ds4_gpu_tensor *idx_k, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
 int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
