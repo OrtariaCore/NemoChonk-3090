@@ -299,6 +299,45 @@ __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0,
     for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = hbuf[j];
 }
 
+/* 7a. Fused Q+K+V causal depthwise conv1d + SiLU for decode/verify (T <= 8): 3 -> 1 launch */
+__global__ void conv1d_silu_qkv_kernel(
+        float *out_q, float *hist_q, float *snap_q, const float *x_q, const float *cw_q, uint32_t Cq,
+        float *out_k, float *hist_k, float *snap_k, const float *x_k, const float *cw_k, uint32_t Ck,
+        float *out_v, float *hist_v, float *snap_v, const float *x_v, const float *cw_v, uint32_t Cv,
+        uint32_t T, uint32_t K, uint32_t snap_steps) {
+    const uint32_t gc = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t Cqk = Cq + Ck;
+    if (gc >= Cqk + Cv) return;
+    float *out, *hist, *snap;
+    const float *x, *cw;
+    uint32_t c, C;
+    if (gc < Cq) {
+        out = out_q; hist = hist_q; snap = snap_q; x = x_q; cw = cw_q; c = gc; C = Cq;
+    } else if (gc < Cqk) {
+        out = out_k; hist = hist_k; snap = snap_k; x = x_k; cw = cw_k; c = gc - Cq; C = Ck;
+    } else {
+        out = out_v; hist = hist_v; snap = snap_v; x = x_v; cw = cw_v; c = gc - Cqk; C = Cv;
+    }
+    const uint32_t ht = K > 1u ? K - 1u : 0u;
+    float hbuf[8];
+    for (uint32_t j = 0; j < ht; j++) hbuf[j] = hist[(uint64_t)j * C + c];
+    const float *wc = cw + (uint64_t)c * K;
+    for (uint32_t t = 0; t < T; t++) {
+        const float cur = x[(uint64_t)t * C + c];
+        float acc = 0.0f;
+        for (uint32_t j = 0; j < ht; j++) acc += hbuf[j] * wc[j];
+        acc += cur * wc[ht];
+        out[(uint64_t)t * C + c] = siluf(acc);
+        for (uint32_t j = 0; j + 1u < ht; j++) hbuf[j] = hbuf[j + 1u];
+        if (ht > 0) hbuf[ht - 1u] = cur;
+        if (t < snap_steps && snap) {
+            float *hs = snap + (uint64_t)t * ht * C;
+            for (uint32_t j = 0; j < ht; j++) hs[(uint64_t)j * C + c] = hbuf[j];
+        }
+    }
+    for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = hbuf[j];
+}
+
 /* 7b. Parallel prefill conv1d + SiLU (T > 8, no snapshot): 8 tokens per thread across grid.y */
 __global__ void conv1d_silu_prefill_kernel(float *out, const float *hist, const float *x,
         const float *cw, uint32_t T, uint32_t C, uint32_t K) {
@@ -2383,6 +2422,25 @@ extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
     return m5_gpu::ok_launch("Mistral 5 conv1d_silu");
 }
 
+extern "C" int ds4_gpu_m5_conv1d_silu_qkv_tensor(
+        ds4_gpu_tensor *out_q, ds4_gpu_tensor *hist_q, ds4_gpu_tensor *snap_q, const ds4_gpu_tensor *x_q, uint64_t cw_q_off, uint32_t Cq,
+        ds4_gpu_tensor *out_k, ds4_gpu_tensor *hist_k, ds4_gpu_tensor *snap_k, const ds4_gpu_tensor *x_k, uint64_t cw_k_off, uint32_t Ck,
+        ds4_gpu_tensor *out_v, ds4_gpu_tensor *hist_v, ds4_gpu_tensor *snap_v, const ds4_gpu_tensor *x_v, uint64_t cw_v_off, uint32_t Cv,
+        const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t conv_k) {
+    if (!n_tokens || n_tokens > 8u || !Cq || !Ck || !Cv || !conv_k || conv_k > 8u) return 0;
+    const float *cw_q = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_q_off, (uint64_t)Cq * conv_k * sizeof(float));
+    const float *cw_k = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_k_off, (uint64_t)Ck * conv_k * sizeof(float));
+    const float *cw_v = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_v_off, (uint64_t)Cv * conv_k * sizeof(float));
+    if (!cw_q || !cw_k || !cw_v) return 0;
+    const uint32_t total_c = Cq + Ck + Cv;
+    m5_gpu::conv1d_silu_qkv_kernel<<<(total_c + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
+        (float *)out_q->ptr, (float *)hist_q->ptr, snap_q ? (float *)snap_q->ptr : NULL, (const float *)x_q->ptr, cw_q, Cq,
+        (float *)out_k->ptr, (float *)hist_k->ptr, snap_k ? (float *)snap_k->ptr : NULL, (const float *)x_k->ptr, cw_k, Ck,
+        (float *)out_v->ptr, (float *)hist_v->ptr, snap_v ? (float *)snap_v->ptr : NULL, (const float *)x_v->ptr, cw_v, Cv,
+        n_tokens, conv_k, m5_snap_rows(n_tokens));
+    return m5_gpu::ok_launch("Mistral 5 conv1d_silu_qkv");
+}
+
 extern "C" int ds4_gpu_m5_gdp_scan_tensor(
         ds4_gpu_tensor *o_out, ds4_gpu_tensor *S_buf, ds4_gpu_tensor *S_snap_t0,
         const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
@@ -3042,6 +3100,35 @@ extern "C" int ds4_gpu_m5_matmul_f32_vec_tensor(
     default: return 0;
     }
     return m5_gpu::ok_launch("Mistral 5 matmul_f32_vec");
+}
+
+extern "C" int ds4_gpu_m5_matmul_q8_0_multi_tensor(
+        int n_projs, ds4_gpu_tensor *const *outs, const void *model_map, uint64_t model_size,
+        const uint64_t *weight_offsets, uint64_t in_dim, const uint64_t *out_dims,
+        const ds4_gpu_tensor *x, uint32_t n_tokens) {
+#ifndef __HIP_PLATFORM_AMD__
+    if (n_projs < 2 || n_projs > 6 || !outs || !model_map || !weight_offsets || !out_dims || !x) return 0;
+    if (n_tokens == 0 || n_tokens > 4u || (in_dim % 256u) != 0u) return 0;
+    const uint64_t row_b = (in_dim / 32u) * 34u;
+    const void *W[6];
+    float *O[6];
+    int M[6];
+    for (int i = 0; i < n_projs; i++) {
+        if (!outs[i] || !out_dims[i]) return 0;
+        const char *wp = m5_gpu::weight_ptr(model_map, model_size, weight_offsets[i], out_dims[i] * row_b);
+        if (!wp) return 0;
+        W[i] = (const void *)wp;
+        O[i] = (float *)outs[i]->ptr;
+        M[i] = (int)out_dims[i];
+    }
+    const int rc = ds4_mmq_q8_0_dense_multi_vec(
+        n_projs, W, (const float *)x->ptr, O, M, (int)n_tokens, (int)in_dim, cuda_decode_stream());
+    return rc == 0 ? 1 : 0;
+#else
+    (void)n_projs; (void)outs; (void)model_map; (void)model_size;
+    (void)weight_offsets; (void)in_dim; (void)out_dims; (void)x; (void)n_tokens;
+    return 0;
+#endif
 }
 
 extern "C" int ds4_gpu_m5_dense_gemv_tensor(

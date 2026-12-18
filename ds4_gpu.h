@@ -111,6 +111,10 @@ void ds4_gpu_m5_set_q8_1_reuse(int reuse);
 int ds4_gpu_m5_matmul_f32_vec_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
                                      uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
                                      const ds4_gpu_tensor *x, uint32_t n_tokens);
+int ds4_gpu_m5_matmul_q8_0_multi_tensor(
+        int n_projs, ds4_gpu_tensor *const *outs, const void *model_map, uint64_t model_size,
+        const uint64_t *weight_offsets, uint64_t in_dim, const uint64_t *out_dims,
+        const ds4_gpu_tensor *x, uint32_t n_tokens);
 int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            uint64_t up_bytes, uint64_t dn_bytes,
                            uint32_t n, const int32_t *vslot,
@@ -3974,6 +3978,11 @@ int ds4_gpu_m5_conv1d_silu_tensor(
         const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t cw_offset,
         uint32_t n_tokens, uint32_t channels, uint32_t conv_k);
+int ds4_gpu_m5_conv1d_silu_qkv_tensor(
+        ds4_gpu_tensor *out_q, ds4_gpu_tensor *hist_q, ds4_gpu_tensor *snap_q, const ds4_gpu_tensor *x_q, uint64_t cw_q_off, uint32_t Cq,
+        ds4_gpu_tensor *out_k, ds4_gpu_tensor *hist_k, ds4_gpu_tensor *snap_k, const ds4_gpu_tensor *x_k, uint64_t cw_k_off, uint32_t Ck,
+        ds4_gpu_tensor *out_v, ds4_gpu_tensor *hist_v, ds4_gpu_tensor *snap_v, const ds4_gpu_tensor *x_v, uint64_t cw_v_off, uint32_t Cv,
+        const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t conv_k);
 int ds4_gpu_m5_gdp_scan_tensor(
         ds4_gpu_tensor *o_out, ds4_gpu_tensor *S_buf, ds4_gpu_tensor *S_snap_t0,
         const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,

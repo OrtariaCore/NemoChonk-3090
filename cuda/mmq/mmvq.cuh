@@ -47,6 +47,11 @@ void mul_mat_vec_q8_0_dense_fast_launch(
         const int stride_row_x, const int stride_col_y, const int stride_col_dst,
         cudaStream_t stream);
 
+void mul_mat_vec_q8_0_dense_multi_launch(
+        int n_projs, const void * const * vx, const void * vy, float * const * dst,
+        const int * nrows_x, const int ncols_x, const int ncols_dst,
+        const int stride_row_x, const int stride_col_y, cudaStream_t stream);
+
 #ifdef DS4_MMVQ_INCLUDE_GGML_ENTRIES
 // Original upstream ggml-graph entries.  Disabled by default in the ds4
 // vendor; re-enable for parity comparisons against llama.cpp.

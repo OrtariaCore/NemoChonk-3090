@@ -915,6 +915,16 @@ int ds4_mmq_q8_0_dense_vec(
     int           K,
     cudaStream_t  stream);
 
+int ds4_mmq_q8_0_dense_multi_vec(
+    int                  n_projs,
+    const void * const * W_q8_0,
+    const float        * X_f32,
+    float * const      * out_f32,
+    const int          * M,
+    int                  N,
+    int                  K,
+    cudaStream_t         stream);
+
 int ds4_mmq_q4_K_dense_vec(
     const void  * W_q4_K,
     const float * X_f32,

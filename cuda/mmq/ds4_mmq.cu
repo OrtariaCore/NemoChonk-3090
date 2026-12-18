@@ -3761,7 +3761,7 @@ int ds4_mmq_dense_vec_impl(
     if constexpr (type == GGML_TYPE_Q8_0) {
         static int q8_old = -1;
         if (q8_old < 0) q8_old = getenv("DS4_MMQ_Q8_OLD") != NULL;
-        if (!q8_old && N >= 1 && N <= 4) {
+        if (!q8_old && N >= 1 && N <= 4 && (((uintptr_t)W & 3u) == 0u) && ((s01_row & 1) == 0)) {
             mul_mat_vec_q8_0_dense_fast_launch(
                 W, (const void *)src1_q8_1_ptr, out_f32,
                 K, M, N, (int)s01_row, (int)s11_y, (int)s1_dst, stream);
@@ -6104,6 +6104,44 @@ extern "C" int ds4_mmq_q8_0_dense_vec(
         int M, int N, int K, cudaStream_t stream) {
     return ds4_mmq_dense_vec_impl<GGML_TYPE_Q8_0>(
         "ds4_mmq_q8_0_dense_vec", W, X, out, M, N, K, stream);
+}
+
+extern "C" int ds4_mmq_q8_0_dense_multi_vec(
+        int n_projs, const void * const * W, const float * X_f32,
+        float * const * out_f32, const int * M, int N, int K, cudaStream_t stream) {
+    static int no_multi = -1;
+    if (no_multi < 0) no_multi = (getenv("DS4_MMQ_NO_MULTI") != NULL) || (getenv("DS4_MMQ_Q8_OLD") != NULL);
+    if (no_multi || n_projs < 2 || n_projs > 6 || N < 1 || N > 4 || K <= 0 || (K % 256) != 0 || !X_f32) {
+        return -1;
+    }
+    for (int i = 0; i < n_projs; i++) {
+        if (!W[i] || !out_f32[i] || M[i] <= 0 || (((uintptr_t)W[i] & 3u) != 0u)) return -1;
+    }
+    const int dev = ggml_cuda_get_device();
+    ggml_backend_cuda_context * ctx = get_ctx_for_device(dev);
+    if (!ctx) return -1;
+    ds4_pool_set_stream(stream);
+    const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
+    const size_t  nbytes_q8_1 = (size_t)N * ne10_padded * sizeof(block_q8_1) / QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
+    char *src1_q8_1_ptr = (char *)ds4_mmq_get_persistent_q81_scratch(dev, nbytes_q8_1, stream);
+    if (!src1_q8_1_ptr) {
+        src1_q8_1_pool.alloc(ctx->pool(), nbytes_q8_1);
+        src1_q8_1_ptr = src1_q8_1_pool.get();
+    }
+    quantize_row_q8_1_cuda(
+        X_f32, nullptr, (void *)src1_q8_1_ptr,
+        GGML_TYPE_Q8_0, K,
+        (int64_t)K, (int64_t)K * N, (int64_t)K * N,
+        ne10_padded, N, 1, 1, stream);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return -2;
+    const int s01_row = K / QK8_0;
+    const int s11_y   = (int)(ne10_padded / QK8_1);
+    mul_mat_vec_q8_0_dense_multi_launch(
+        n_projs, W, (const void *)src1_q8_1_ptr, out_f32, M, K, N, s01_row, s11_y, stream);
+    err = cudaGetLastError();
+    return err == cudaSuccess ? 0 : -3;
 }
 
 extern "C" int ds4_mmq_q4_K_dense_pair_vec(

@@ -74524,6 +74524,35 @@ static bool m5_graph_dense_mm_reuse(ds4_gpu_tensor *out, const ds4_model *m, con
     return ok;
 }
 
+static bool m5_graph_dense_mm_multi(int n_projs, ds4_gpu_tensor *const *outs, const ds4_model *m,
+                                    const ds4_tensor *const *ws, const ds4_gpu_tensor *x, uint32_t T) {
+#ifndef __APPLE__
+    if (n_projs >= 2 && n_projs <= 6 && T >= 1u && T <= 4u) {
+        const uint64_t in_dim = ws[0]->dim[0];
+        bool all_q8 = (in_dim % 256u) == 0u;
+        uint64_t offs[6], dims[6];
+        for (int i = 0; i < n_projs && all_q8; i++) {
+            if (!ws[i] || ws[i]->type != DS4_TENSOR_Q8_0 || ws[i]->dim[0] != in_dim) {
+                all_q8 = false;
+            } else {
+                offs[i] = ws[i]->abs_offset;
+                dims[i] = ws[i]->dim[1];
+            }
+        }
+        if (all_q8 && ds4_gpu_m5_matmul_q8_0_multi_tensor(
+                n_projs, outs, m->map, m->size, offs, in_dim, dims, x, T) != 0) {
+            return true;
+        }
+    }
+#endif
+    const bool first_q8 = (ws[0]->type == DS4_TENSOR_Q8_0 && (ws[0]->dim[0] % 256u) == 0u);
+    bool ok = m5_graph_dense_mm(outs[0], m, ws[0], x, T);
+    for (int i = 1; i < n_projs && ok; i++) {
+        ok = m5_graph_dense_mm_reuse(outs[i], m, ws[i], x, T, first_q8);
+    }
+    return ok;
+}
+
 /* DS4_M5_PROFILE: wall time split between prefill chunks (T > 2) and decode steps. */
 static double g_m5_prof_prefill_ms, g_m5_prof_decode_ms;
 static uint64_t g_m5_prof_prefill_tok, g_m5_prof_decode_calls, g_m5_prof_decode_tok;
@@ -75393,6 +75422,7 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
     int32_t *keys = xmalloc((size_t)n_layers * NE * sizeof(int32_t));
     uint8_t *seen = xcalloc((size_t)n_layers * NE, 1);
     const char *hot = getenv("DS4_M5_HOTLIST");
+    uint32_t mtp_hot_keys = 0;
     if (hot && *hot) {
         FILE *f = fopen(hot, "r");
         if (f) {
@@ -75402,6 +75432,7 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
                 const bool valid = (a < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(a) : (w->m5_mtp_up_exps != NULL && !skip_mtp);
                 if (!valid || seen[(size_t)a * NE + b]) continue;
                 seen[(size_t)a * NE + b] = 1;
+                if (a == g_ds4_m5.n_blocks) mtp_hot_keys++;
                 keys[n_keys++] = (int32_t)((a << 16) | b);
             }
             fclose(f);
@@ -75419,6 +75450,28 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
     if (g->ssd_n_slots > n_keys) g->ssd_n_slots = n_keys;
     g->ssd_scratch_n = (g->ssd_n_slots > 128u && getenv("DS4_M5_NO_H2D_SCRATCH") == NULL) ? 48u : 0u;
     g->ssd_cache_slots = g->ssd_n_slots - g->ssd_scratch_n;
+    /* When MTP is active and hotlist has 0 MTP keys, pre-seed MTP experts into the
+     * coldest tail of VRAM cache to avoid cold-start draft misses. */
+    if (!skip_mtp && w->m5_mtp_up_exps && mtp_hot_keys == 0 && g->ssd_cache_slots >= 4000u) {
+        const char *se = getenv("DS4_M5_MTP_SEED");
+        int seed = se ? atoi(se) : 192;
+        if (seed > (int)NE) seed = (int)NE;
+        if (seed > 0) {
+            uint32_t placed = 0;
+            for (uint32_t i = g->ssd_cache_slots; i < n_keys && placed < (uint32_t)seed; i++) {
+                if (((uint32_t)keys[i] >> 16) == g_ds4_m5.n_blocks) {
+                    const uint32_t dst_i = g->ssd_cache_slots - (uint32_t)seed + placed;
+                    const int32_t tmp = keys[dst_i];
+                    keys[dst_i] = keys[i];
+                    keys[i] = tmp;
+                    placed++;
+                }
+            }
+            if (placed > 0) {
+                fprintf(stderr, "ds4: Mistral 5 RAM tier: pre-seeded %u MTP experts in VRAM\n", placed);
+            }
+        }
+    }
     g->ram_n_slots = n_keys - g->ssd_cache_slots;
     g->ram_chunk_slots = 128;
     g->ram_n_chunks = (g->ram_n_slots + g->ram_chunk_slots - 1) / g->ram_chunk_slots;
@@ -76126,23 +76179,30 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->normed, g->R, m->map, m->size,
                     l->m5_attn_read->abs_offset, l->attn_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
             if (ds4_m5_is_gdp(il)) {
-                const bool q_is_q8 = (l->m5_gdp_q->type == DS4_TENSOR_Q8_0 && (l->m5_gdp_q->dim[0] % 256u) == 0u);
-                ok = ok && m5_graph_dense_mm(g->q_buf, m, l->m5_gdp_q, g->normed, T);
-                ok = ok && m5_graph_dense_mm_reuse(g->k_buf, m, l->m5_gdp_k, g->normed, T, q_is_q8);
-                ok = ok && m5_graph_dense_mm_reuse(g->v_buf, m, l->m5_gdp_v, g->normed, T, q_is_q8);
-                ok = ok && m5_graph_dense_mm_reuse(g->dec_buf, m, l->m5_gdp_decay, g->normed, T, q_is_q8);
-                ok = ok && m5_graph_dense_mm_reuse(g->beta_buf, m, l->m5_gdp_beta, g->normed, T, q_is_q8);
-                ok = ok && m5_graph_dense_mm_reuse(g->gate_buf, m, l->m5_gdp_gate, g->normed, T, q_is_q8);
+                ds4_gpu_tensor *const gdp_outs[6] = { g->q_buf, g->k_buf, g->v_buf, g->dec_buf, g->beta_buf, g->gate_buf };
+                const ds4_tensor *const gdp_ws[6] = { l->m5_gdp_q, l->m5_gdp_k, l->m5_gdp_v, l->m5_gdp_decay, l->m5_gdp_beta, l->m5_gdp_gate };
+                ok = ok && m5_graph_dense_mm_multi(6, gdp_outs, m, gdp_ws, g->normed, T);
                 const bool snap_t0 = is_verify; /* slots 0..T-2: state after token t */
-                ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->q_conv, g->gdp_q_hist[il],
-                        snap_t0 ? g->mtp_snap_gdp_q_hist[il] : NULL, g->q_buf,
-                        m->map, m->size, l->m5_gdp_q_conv->abs_offset, T, qk_dim, ck);
-                ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->k_conv, g->gdp_k_hist[il],
-                        snap_t0 ? g->mtp_snap_gdp_k_hist[il] : NULL, g->k_buf,
-                        m->map, m->size, l->m5_gdp_k_conv->abs_offset, T, nh * qk_dim, ck);
-                ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->v_conv, g->gdp_v_hist[il],
-                        snap_t0 ? g->mtp_snap_gdp_v_hist[il] : NULL, g->v_buf,
-                        m->map, m->size, l->m5_gdp_v_conv->abs_offset, T, nh * v_dim, ck);
+#ifndef __APPLE__
+                if (ok && T <= 8u) {
+                    ok = ds4_gpu_m5_conv1d_silu_qkv_tensor(
+                            g->q_conv, g->gdp_q_hist[il], snap_t0 ? g->mtp_snap_gdp_q_hist[il] : NULL, g->q_buf, l->m5_gdp_q_conv->abs_offset, qk_dim,
+                            g->k_conv, g->gdp_k_hist[il], snap_t0 ? g->mtp_snap_gdp_k_hist[il] : NULL, g->k_buf, l->m5_gdp_k_conv->abs_offset, nh * qk_dim,
+                            g->v_conv, g->gdp_v_hist[il], snap_t0 ? g->mtp_snap_gdp_v_hist[il] : NULL, g->v_buf, l->m5_gdp_v_conv->abs_offset, nh * v_dim,
+                            m->map, m->size, T, ck) != 0;
+                } else
+#endif
+                {
+                    ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->q_conv, g->gdp_q_hist[il],
+                            snap_t0 ? g->mtp_snap_gdp_q_hist[il] : NULL, g->q_buf,
+                            m->map, m->size, l->m5_gdp_q_conv->abs_offset, T, qk_dim, ck);
+                    ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->k_conv, g->gdp_k_hist[il],
+                            snap_t0 ? g->mtp_snap_gdp_k_hist[il] : NULL, g->k_buf,
+                            m->map, m->size, l->m5_gdp_k_conv->abs_offset, T, nh * qk_dim, ck);
+                    ok = ok && ds4_gpu_m5_conv1d_silu_tensor(g->v_conv, g->gdp_v_hist[il],
+                            snap_t0 ? g->mtp_snap_gdp_v_hist[il] : NULL, g->v_buf,
+                            m->map, m->size, l->m5_gdp_v_conv->abs_offset, T, nh * v_dim, ck);
+                }
                 ok = ok && ds4_gpu_m5_gdp_scan_tensor(g->o_buf, g->gdp_state[il],
                         snap_t0 ? g->mtp_snap_gdp_state[il] : NULL,
                         g->q_conv, g->k_conv, g->v_conv, g->dec_buf, g->beta_buf,
@@ -76152,25 +76212,27 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                         m->map, m->size, l->m5_gdp_o_norm->abs_offset, T, qk_h, v_dim / qk_h, DS4_RMS_EPS);
                 ok = ok && m5_graph_dense_mm(g->u, m, l->m5_gdp_out, g->normed_o, T);
             } else {
-                const bool aq_is_q8 = (l->attn_q->type == DS4_TENSOR_Q8_0 && (l->attn_q->dim[0] % 256u) == 0u);
-                ok = ok && m5_graph_dense_mm(g->q_buf, m, l->attn_q, g->normed, T);
-                ok = ok && m5_graph_dense_mm_reuse(g->k_buf, m, l->attn_k, g->normed, T, aq_is_q8);
-                ok = ok && m5_graph_dense_mm_reuse(g->v_buf, m, l->attn_v, g->normed, T, aq_is_q8);
-                ok = ok && ds4_gpu_m5_kv_store_tensor(g->kv_k[il], g->kv_v[il], g->k_buf, g->v_buf,
-                        T, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, pos0);
                 if (g_ds4_m5.dsa_n_head > 0) {
                     const uint32_t ih = g_ds4_m5.dsa_n_head, id = g_ds4_m5.dsa_head_dim;
-                    const bool wk_is_q8 = (l->m5_idx_wk->type == DS4_TENSOR_Q8_0 && (l->m5_idx_wk->dim[0] % 256u) == 0u);
+                    ds4_gpu_tensor *const attn_outs[5] = { g->q_buf, g->k_buf, g->v_buf, g->idx_ki_raw, g->idx_wi };
+                    const ds4_tensor *const attn_ws[5] = { l->attn_q, l->attn_k, l->attn_v, l->m5_idx_wk, l->m5_idx_weights };
+                    ok = ok && m5_graph_dense_mm_multi(5, attn_outs, m, attn_ws, g->normed, T);
+                    ok = ok && ds4_gpu_m5_kv_store_tensor(g->kv_k[il], g->kv_v[il], g->k_buf, g->v_buf,
+                            T, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, pos0);
                     ok = ok && ds4_gpu_m5_layernorm_tensor(g->idx_qin, g->normed, m->map, m->size,
                             l->m5_idx_q_norm->abs_offset, l->m5_idx_q_norm_bias->abs_offset, T, E, 0, 1e-6f);
                     ok = ok && m5_graph_dense_mm(g->idx_qi, m, l->m5_idx_wq_b, g->idx_qin, T);
-                    ok = ok && m5_graph_dense_mm(g->idx_ki_raw, m, l->m5_idx_wk, g->normed, T);
                     ok = ok && ds4_gpu_m5_idx_key_store_tensor(g->idx_k[il], g->idx_ki_raw, m->map, m->size,
                             l->m5_idx_k_norm->abs_offset, l->m5_idx_k_norm_bias->abs_offset, T, id,
                             use_dpos ? UINT32_MAX : pos0, 1e-6f);
-                    ok = ok && m5_graph_dense_mm_reuse(g->idx_wi, m, l->m5_idx_weights, g->normed, T, wk_is_q8);
                     ok = ok && ds4_gpu_m5_dsa_select_tensor(g->idx_sel, g->idx_scores,
                             g->idx_qi, g->idx_wi, g->idx_k[il], T, pos0, ih, id, g_ds4_m5.dsa_top_k);
+                } else {
+                    ds4_gpu_tensor *const attn_outs[3] = { g->q_buf, g->k_buf, g->v_buf };
+                    const ds4_tensor *const attn_ws[3] = { l->attn_q, l->attn_k, l->attn_v };
+                    ok = ok && m5_graph_dense_mm_multi(3, attn_outs, m, attn_ws, g->normed, T);
+                    ok = ok && ds4_gpu_m5_kv_store_tensor(g->kv_k[il], g->kv_v[il], g->k_buf, g->v_buf,
+                            T, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, pos0);
                 }
                 ok = ok && ds4_gpu_m5_attn_nope_mqa_tensor(g->o_buf, g->q_buf, g->kv_k[il], g->kv_v[il],
                         g_ds4_m5.dsa_n_head > 0 ? g->idx_sel : NULL,
@@ -76557,13 +76619,23 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
         const bool has_mtp_dsa = (g_ds4_m5.dsa_n_head > 0 && w->m5_mtp_idx_wq_b && g->mtp_idx_k);
         ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->normed, g->mtp_x, m->map, m->size,
                       w->m5_mtp_attn_norm->abs_offset, 1, E, 0, DS4_RMS_EPS);
-        ok = ok && m5_graph_dense_mm(g->k_buf, m, w->m5_mtp_attn_k, g->normed, 1);
-        ok = ok && m5_graph_dense_mm(g->v_buf, m, w->m5_mtp_attn_v, g->normed, 1);
+        {
+            ds4_gpu_tensor *ma_outs[5];
+            const ds4_tensor *ma_ws[5];
+            int np = 0;
+            if (want_head) { ma_outs[np] = g->q_buf; ma_ws[np] = w->m5_mtp_attn_q; np++; }
+            ma_outs[np] = g->k_buf; ma_ws[np] = w->m5_mtp_attn_k; np++;
+            ma_outs[np] = g->v_buf; ma_ws[np] = w->m5_mtp_attn_v; np++;
+            if (has_mtp_dsa) {
+                ma_outs[np] = g->idx_ki_raw; ma_ws[np] = w->m5_mtp_idx_wk; np++;
+                if (want_head) { ma_outs[np] = g->idx_wi; ma_ws[np] = w->m5_mtp_idx_weights; np++; }
+            }
+            ok = ok && m5_graph_dense_mm_multi(np, ma_outs, m, ma_ws, g->normed, 1);
+        }
         ok = ok && ds4_gpu_m5_kv_store_tensor(g->mtp_kv_k, g->mtp_kv_v, g->k_buf, g->v_buf,
                       1, DS4_N_HEAD_KV * DS4_N_HEAD_DIM, mpos);
         if (ok && has_mtp_dsa) {
             const uint32_t id = g_ds4_m5.dsa_head_dim;
-            ok = ok && m5_graph_dense_mm(g->idx_ki_raw, m, w->m5_mtp_idx_wk, g->normed, 1);
             ok = ok && ds4_gpu_m5_idx_key_store_tensor(g->mtp_idx_k, g->idx_ki_raw, m->map, m->size,
                           w->m5_mtp_idx_k_norm->abs_offset, w->m5_mtp_idx_k_norm_bias->abs_offset,
                           1, id, use_dpos ? UINT32_MAX : mpos, 1e-6f);
@@ -76575,11 +76647,9 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
                               w->m5_mtp_idx_q_norm->abs_offset, w->m5_mtp_idx_q_norm_bias->abs_offset,
                               1, E, 0, 1e-6f);
                 ok = ok && m5_graph_dense_mm(g->idx_qi, m, w->m5_mtp_idx_wq_b, g->idx_qin, 1);
-                ok = ok && m5_graph_dense_mm(g->idx_wi, m, w->m5_mtp_idx_weights, g->normed, 1);
                 ok = ok && ds4_gpu_m5_dsa_select_tensor(g->idx_sel, g->idx_scores,
                               g->idx_qi, g->idx_wi, g->mtp_idx_k, 1, mpos, ih, id, g_ds4_m5.dsa_top_k);
             }
-            ok = ok && m5_graph_dense_mm(g->q_buf, m, w->m5_mtp_attn_q, g->normed, 1);
             ok = ok && ds4_gpu_m5_attn_nope_mqa_tensor(g->o_buf, g->q_buf, g->mtp_kv_k, g->mtp_kv_v,
                           has_mtp_dsa ? g->idx_sel : NULL, 1, mpos,
                           DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM,
@@ -82479,8 +82549,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
         const char *pc_def_env = getenv("DS4_M5_PREFILL_CHUNK");
+        const uint32_t def_chunk = (ctx_size <= 65536 && e->ssd_streaming_cache_experts <= 7100u) ? 1024u : 512u;
         uint32_t cap = e->prefill_chunk > 0 ? (uint32_t)e->prefill_chunk :
-                       ((pc_def_env && atoi(pc_def_env) > 0) ? (uint32_t)atoi(pc_def_env) : 512u);
+                       ((pc_def_env && atoi(pc_def_env) > 0) ? (uint32_t)atoi(pc_def_env) : def_chunk);
         if (g_ds4_m5.dsa_n_head > 0 && ctx_size > 0) {
             /* Keep DSA idx_scores[cap * ctx_size] <= 128 MiB while still batching
              * large prefill chunks (512 tok/chunk up to 64k ctx, 256 at 128k). */
