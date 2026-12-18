@@ -75352,7 +75352,18 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->idx_qi     = m5_alloc_f32(T * IH * ID);
         g->idx_ki_raw = m5_alloc_f32(T * ID);
         g->idx_wi     = m5_alloc_f32(T * IH);
-        g->idx_scores = m5_alloc_f32(T * ctx_cap);
+        {
+            /* DSA scores are produced in token sub-chunks (see ds4_gpu_m5_dsa_select_tensor),
+             * so the buffer only needs sub x ctx floats, independent of the prefill chunk. */
+            const char *mb_env = getenv("DS4_M5_DSA_SCORES_MB");
+            const uint64_t mb = (mb_env && atoi(mb_env) > 0) ? (uint64_t)atoi(mb_env) : 128u;
+            uint64_t sub = (mb * 1024u * 1024u) / ((uint64_t)(ctx_cap ? ctx_cap : 1u) * sizeof(float));
+            if (sub < 1u) sub = 1u;
+            if (sub > T) sub = T;
+            g->idx_scores = m5_alloc_f32(sub * ctx_cap);
+            fprintf(stderr, "ds4: Mistral 5 graph: prefill chunk T=%u, ctx=%u, DSA score sub-chunk=%llu tokens\n",
+                    (unsigned)T, (unsigned)ctx_cap, (unsigned long long)sub);
+        }
         g->idx_sel    = m5_alloc_i32(T * g_ds4_m5.dsa_top_k);
         ok = ok && g->idx_qin && g->idx_qi && g->idx_ki_raw && g->idx_wi && g->idx_scores && g->idx_sel;
     }
@@ -81831,11 +81842,11 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         if (g_ds4_m5.dsa_n_head > 0 && ctx_size > 0) {
             /* Keep DSA idx_scores[cap * ctx_size] <= 128 MiB while still batching
              * large prefill chunks (512 tok/chunk up to 64k ctx, 256 at 128k). */
-            const char *dsa_mb_env = getenv("DS4_M5_DSA_SCORES_MB");
-            const uint64_t dsa_mb = (dsa_mb_env && atoi(dsa_mb_env) > 0) ? (uint64_t)atoi(dsa_mb_env) : 128u;
-            uint32_t dsa_cap = (uint32_t)((dsa_mb * 1024u * 1024u) / ((uint64_t)ctx_size * sizeof(float)));
-            if (dsa_cap < 64u) dsa_cap = 64u;
-            if (cap > dsa_cap) cap = dsa_cap;
+            /* DSA scores are sub-chunked on the GPU side, so the prefill chunk is no
+             * longer bounded by ctx; keep activations modest at very long contexts. */
+            const char *pc_env = getenv("DS4_M5_LONG_CHUNK");
+            const uint32_t long_cap = (pc_env && atoi(pc_env) > 0) ? (uint32_t)atoi(pc_env) : 512u;
+            if (ctx_size > 65536 && cap > long_cap) cap = long_cap;
         }
         if (cap > (uint32_t)ctx_size) cap = (uint32_t)ctx_size;
         if (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u,
