@@ -4406,8 +4406,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
         int cap = moe_x_env;
         if (cap <= 0) {
             const int64_t avg = (args.ncols_dst + args.nchannels_y - 1) / args.nchannels_y;
-            if (avg <= 12)      cap = 16;
-            else if (avg <= 24) cap = 32;
+            if (avg <= 24)      cap = 32;
             else if (avg <= 48) cap = 64;
             else                cap = mmq_x_max;
         }

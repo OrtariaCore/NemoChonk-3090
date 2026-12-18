@@ -75432,9 +75432,13 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             }
             if (n_slots < (uint32_t)K) n_slots = (uint32_t)K;
             if ((uint64_t)n_slots > total_exps) n_slots = (uint32_t)total_exps;
-            /* Ensure one chunk's active routed experts always fit in the LRU cache */
-            const uint32_t max_t_for_slots = n_slots / (uint32_t)K;
-            if (cap_tokens > max_t_for_slots) cap_tokens = max_t_for_slots ? max_t_for_slots : 1u;
+            /* Ensure one chunk's active routed experts always fit in the LRU cache.
+             * A single layer has only NE distinct experts, so when n_slots >= NE any
+             * chunk size T fits in the cache simultaneously. */
+            if (n_slots < (uint32_t)NE) {
+                const uint32_t max_t_for_slots = n_slots / (uint32_t)K;
+                if (cap_tokens > max_t_for_slots) cap_tokens = max_t_for_slots ? max_t_for_slots : 1u;
+            }
 
             g->ssd_streaming = true;
             g->ssd_fd = m->fd;
@@ -82187,7 +82191,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     s->ctx_size = ctx_size;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
-        uint32_t cap = e->prefill_chunk > 0 ? (uint32_t)e->prefill_chunk : 512u;
+        const char *pc_def_env = getenv("DS4_M5_PREFILL_CHUNK");
+        uint32_t cap = e->prefill_chunk > 0 ? (uint32_t)e->prefill_chunk :
+                       ((pc_def_env && atoi(pc_def_env) > 0) ? (uint32_t)atoi(pc_def_env) : 512u);
         if (g_ds4_m5.dsa_n_head > 0 && ctx_size > 0) {
             /* Keep DSA idx_scores[cap * ctx_size] <= 128 MiB while still batching
              * large prefill chunks (512 tok/chunk up to 64k ctx, 256 at 128k). */
