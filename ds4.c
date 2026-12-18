@@ -69284,9 +69284,11 @@ static bool imatrix_read_text_file(const char *path, char **out, size_t *len_out
     return true;
 }
 
-static char *imatrix_trim_block(char *p, char *end) {
+static char *imatrix_trim_block(char *p, char *end, char **nul_pos, char *saved_ch) {
     while (p < end && isspace((unsigned char)*p)) p++;
     while (end > p && isspace((unsigned char)end[-1])) end--;
+    if (nul_pos) *nul_pos = end;
+    if (saved_ch) *saved_ch = *end;
     *end = '\0';
     return p;
 }
@@ -69375,8 +69377,9 @@ static int ds4_engine_collect_sequential_imatrix(
 
         char *next = imatrix_find_marker(dataset, start, marker_lit);
         char *end = next ? next : dataset + dataset_len;
-        const char saved = *end;
-        char *prompt_text = imatrix_trim_block(start, end);
+        char *nul_pos = end;
+        char saved = *end;
+        char *prompt_text = imatrix_trim_block(start, end, &nul_pos, &saved);
         if (prompt_text[0] != '\0') {
             token_vec prompt = {0};
             ds4_tokenize_rendered_chat(e, prompt_text, &prompt);
@@ -69439,7 +69442,7 @@ static int ds4_engine_collect_sequential_imatrix(
             }
             token_vec_free(&prompt);
         }
-        *end = saved;
+        *nul_pos = saved;
         if (sample_target_reached) break;
         if (!next) break;
         cursor = next;
@@ -69582,8 +69585,9 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
 
         char *next = imatrix_find_marker(dataset, start, marker_lit);
         char *end = next ? next : dataset + dataset_len;
+        char *nul_pos = end;
         char saved = *end;
-        char *prompt_text = imatrix_trim_block(start, end);
+        char *prompt_text = imatrix_trim_block(start, end, &nul_pos, &saved);
         if (prompt_text[0] != '\0') {
             token_vec prompt = {0};
             ds4_tokenize_rendered_chat(e, prompt_text, &prompt);
@@ -69615,7 +69619,7 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
                 if (!ok) {
                     fprintf(stderr, "ds4: imatrix prefill failed at prompt %d\n", prompts_done + 1);
                     token_vec_free(&prompt);
-                    *end = saved;
+                    *nul_pos = saved;
                     break;
                 }
                 prompts_done++;
@@ -69640,7 +69644,7 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
             }
             token_vec_free(&prompt);
         }
-        *end = saved;
+        *nul_pos = saved;
         if (sample_target_reached) break;
         if (!next) break;
         cursor = next;

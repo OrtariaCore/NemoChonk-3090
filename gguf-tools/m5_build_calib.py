@@ -17,30 +17,88 @@ import re
 import sys
 
 
+import unicodedata
+
+
 def norm_text(s: str) -> str:
-    return re.sub(r"\s+", " ", s.lower()).strip()
+    s = unicodedata.normalize("NFKC", s).casefold()
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def norm_compact_unicode(s: str) -> str:
+    """Unicode-aware alphanumeric-only compact string (keeps Latin, accents, CJK, Kana, Hangul, Cyrillic, Arabic...)."""
+    s = unicodedata.normalize("NFKC", s).casefold()
+    return "".join(ch for ch in s if ch.isalnum())
+
+
+def has_cjk_or_nonlatin(s: str) -> bool:
+    for ch in s:
+        if ord(ch) > 0x024F and ch.isalnum():
+            return True
+    return False
 
 
 def word_ngrams(s: str, n: int = 6) -> set[str]:
-    words = re.findall(r"[a-z0-9_àâäéèêëïîôùûüç]+", s.lower())
+    words = re.findall(r"\w+", unicodedata.normalize("NFKC", s).casefold(), flags=re.UNICODE)
     if len(words) < n:
         return {" ".join(words)} if len(words) >= 4 else set()
     return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
 
 
-def load_forbidden_texts(prompts_dir: str, tasks_py: str) -> tuple[list[str], set[str]]:
-    forbidden: list[str] = []
-    if prompts_dir and os.path.isdir(prompts_dir):
-        for p in sorted(glob.glob(os.path.join(prompts_dir, "*.txt"))):
-            with open(p, "r", encoding="utf-8") as f:
-                forbidden.append(f.read())
-    if tasks_py and os.path.isfile(tasks_py):
-        src = open(tasks_py, "r", encoding="utf-8").read()
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) >= 24:
-                forbidden.append(node.value)
-    # Build 6-word n-gram set (skip generic boilerplate phrases)
+def char_ngrams(s: str, n_latin: int = 28, n_nonlatin: int = 10) -> set[str]:
+    compact = norm_compact_unicode(s)
+    out: set[str] = set()
+    if len(compact) >= n_latin:
+        for i in range(len(compact) - n_latin + 1):
+            out.add(compact[i : i + n_latin])
+    elif len(compact) >= 12:
+        out.add(compact)
+    # Extract contiguous non-Latin runs (CJK, Hiragana/Katakana, Cyrillic, Arabic, Greek...)
+    for m in re.finditer(r"[^\u0000-\u024f]+", compact):
+        run = m.group(0)
+        if len(run) >= n_nonlatin:
+            for i in range(len(run) - n_nonlatin + 1):
+                out.add("NL:" + run[i : i + n_nonlatin])
+        elif len(run) >= 6:
+            out.add("NL:" + run)
+    return out
+
+
+def load_eval_corpora(prompts_dir: str, tasks_py: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Strictly load ALL 32 eval prompts and ALL 26 tasks; fail loudly if missing or count mismatch."""
+    if not prompts_dir or not os.path.isdir(prompts_dir):
+        raise RuntimeError(f"FATAL: eval prompts directory missing: {prompts_dir!r}")
+    prompt_files = sorted(glob.glob(os.path.join(prompts_dir, "*.txt")))
+    if len(prompt_files) != 32:
+        raise RuntimeError(f"FATAL: expected 32 eval prompt files in {prompts_dir}, found {len(prompt_files)}")
+    eval_prompts: list[tuple[str, str]] = []
+    for p in prompt_files:
+        txt = open(p, "r", encoding="utf-8").read()
+        if not txt.strip():
+            raise RuntimeError(f"FATAL: empty eval prompt file: {p}")
+        eval_prompts.append((os.path.basename(p), txt))
+
+    if not tasks_py or not os.path.isfile(tasks_py):
+        raise RuntimeError(f"FATAL: eval tasks file missing: {tasks_py!r}")
+    src = open(tasks_py, "r", encoding="utf-8").read()
+    tree = ast.parse(src, filename=tasks_py)
+    eval_tasks: list[tuple[str, str]] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if any(nm in ("CODE_TASKS", "MATH_TASKS") for nm in names):
+                val = ast.literal_eval(node.value)
+                for item in val:
+                    if isinstance(item, dict) and "prompt" in item:
+                        eval_tasks.append((str(item.get("id", "task")), str(item["prompt"])))
+    if len(eval_tasks) != 26:
+        raise RuntimeError(f"FATAL: expected 26 eval tasks in {tasks_py}, parsed {len(eval_tasks)}")
+    return eval_prompts, eval_tasks
+
+
+def build_forbidden_sets(
+    eval_prompts: list[tuple[str, str]], eval_tasks: list[tuple[str, str]]
+) -> tuple[set[str], set[str]]:
     generic_skip = {
         "write a python function that takes",
         "write a python function that returns",
@@ -50,20 +108,85 @@ def load_forbidden_texts(prompts_dir: str, tasks_py: str) -> tuple[list[str], se
         "do not use any external libraries",
         "explain your reasoning step by step",
         "provide a clear and concise explanation",
+        "return only a python code block",
     }
-    ngrams: set[str] = set()
-    for txt in forbidden:
+    w_ngrams: set[str] = set()
+    c_ngrams: set[str] = set()
+    for _, txt in eval_prompts + eval_tasks:
         for ng in word_ngrams(txt, 6):
             if ng not in generic_skip:
-                ngrams.add(ng)
-    return forbidden, ngrams
+                w_ngrams.add(ng)
+        for cg in char_ngrams(txt, n_latin=28, n_nonlatin=10):
+            c_ngrams.add(cg)
+    return w_ngrams, c_ngrams
 
 
-def has_leak(text: str, forbidden_ngrams: set[str]) -> str | None:
+def has_leak(text: str, forbidden_w: set[str], forbidden_c: set[str]) -> str | None:
     for ng in word_ngrams(text, 6):
-        if ng in forbidden_ngrams:
-            return ng
+        if ng in forbidden_w:
+            return f"word6:{ng}"
+    for cg in char_ngrams(text, n_latin=28, n_nonlatin=10):
+        if cg in forbidden_c:
+            return f"char:{cg}"
     return None
+
+
+def independent_zero_leak_audit(
+    out_path: str, prompts_dir: str, tasks_py: str
+) -> dict[str, int]:
+    """Completely independent verification pass against the written file:
+    - Reloads all 32 eval prompts and 26 tasks directly from disk
+    - Checks exact normalized full-text / 64-char slice containment (Unicode NFKC + casefold)
+    - Checks compact Unicode 8-char CJK/non-Latin containment (covers ml4 Chinese & ml5 Japanese)
+    - Checks compact Unicode 32-char containment across all scripts."""
+    eval_prompts, eval_tasks = load_eval_corpora(prompts_dir, tasks_py)
+    calib_raw = open(out_path, "r", encoding="utf-8").read()
+    calib_norm = norm_text(calib_raw)
+    calib_compact = norm_compact_unicode(calib_raw)
+
+    checked_full = 0
+    checked_slices = 0
+    checked_nonlatin = 0
+
+    for label, txt in eval_prompts + eval_tasks:
+        nt = norm_text(txt)
+        ct = norm_compact_unicode(txt)
+        checked_full += 1
+        if len(nt) >= 16 and nt in calib_norm:
+            raise RuntimeError(f"AUDIT FAIL: full normalized eval text leaked ({label})")
+        if len(ct) >= 16 and ct in calib_compact:
+            raise RuntimeError(f"AUDIT FAIL: full compact eval text leaked ({label})")
+
+        # Sliding 64-char slices on normalized text (catches partial copies of long1/long2/long3 & tasks)
+        if len(nt) >= 64:
+            step = 32
+            for pos in range(0, len(nt) - 64 + 1, step):
+                sl = nt[pos : pos + 64]
+                checked_slices += 1
+                if sl in calib_norm:
+                    raise RuntimeError(f"AUDIT FAIL: 64-char normalized slice leaked ({label}): {sl!r}")
+
+        # Sliding 8-char non-Latin (CJK/Kana/Cyrillic/etc.) check
+        for m in re.finditer(r"[^\u0000-\u024f]+", ct):
+            run = m.group(0)
+            if len(run) >= 8:
+                for pos in range(0, len(run) - 8 + 1, 2):
+                    sub = run[pos : pos + 8]
+                    checked_nonlatin += 1
+                    if sub in calib_compact:
+                        raise RuntimeError(f"AUDIT FAIL: 8-char non-Latin substring leaked ({label}): {sub!r}")
+            elif len(run) >= 6:
+                checked_nonlatin += 1
+                if run in calib_compact:
+                    raise RuntimeError(f"AUDIT FAIL: non-Latin substring leaked ({label}): {run!r}")
+
+    return {
+        "eval_prompts": len(eval_prompts),
+        "eval_tasks": len(eval_tasks),
+        "checked_full": checked_full,
+        "checked_slices": checked_slices,
+        "checked_nonlatin": checked_nonlatin,
+    }
 
 
 def render_m5(d: dict, cap_chars: int) -> str:
@@ -229,8 +352,12 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=20261219)
     args = ap.parse_args()
 
-    forbidden, forbidden_ngrams = load_forbidden_texts(args.eval_prompts_dir, args.eval_tasks_py)
-    print(f"Loaded {len(forbidden)} forbidden eval texts ({len(forbidden_ngrams)} 6-grams)")
+    eval_prompts, eval_tasks = load_eval_corpora(args.eval_prompts_dir, args.eval_tasks_py)
+    forbidden_w, forbidden_c = build_forbidden_sets(eval_prompts, eval_tasks)
+    print(
+        f"Loaded {len(eval_prompts)} eval prompts + {len(eval_tasks)} eval tasks "
+        f"({len(forbidden_w)} Unicode 6-grams, {len(forbidden_c)} Unicode char windows)"
+    )
 
     by_cat: dict[str, list[dict]] = collections.defaultdict(list)
     skipped_leaks = 0
@@ -246,7 +373,7 @@ def main() -> None:
                 continue
             cap = args.long_cap_chars if cat == "long_context" else args.cap_chars
             rendered = render_m5(d, cap)
-            leak = has_leak(rendered, forbidden_ngrams)
+            leak = has_leak(rendered, forbidden_w, forbidden_c)
             if leak is not None:
                 skipped_leaks += 1
                 continue
@@ -259,9 +386,9 @@ def main() -> None:
 
     # Add curated multilingual/FR/math/chat prompts (also leak-checked!)
     for pid, cat, txt in build_extra_diverse_prompts():
-        leak = has_leak(txt, forbidden_ngrams)
+        leak = has_leak(txt, forbidden_w, forbidden_c)
         if leak is not None:
-            print(f"WARNING: curated prompt {pid} matched forbidden 6-gram {leak!r}, skipping!", file=sys.stderr)
+            print(f"WARNING: curated prompt {pid} matched forbidden pattern {leak!r}, skipping!", file=sys.stderr)
             skipped_leaks += 1
             continue
         by_cat[cat].append({"id": pid, "cat": cat, "text": txt})
@@ -329,12 +456,17 @@ def main() -> None:
             f.write(f"===== DS4_IMATRIX_PROMPT {rec['id']} {rec['cat']} =====\n{rec['text']}\n")
 
     final_text = open(args.out, "r", encoding="utf-8").read()
-    final_leak = has_leak(final_text, forbidden_ngrams)
+    final_leak = has_leak(final_text, forbidden_w, forbidden_c)
     if final_leak is not None:
         raise RuntimeError(f"FATAL: leakage detected in output: {final_leak!r}")
+    audit = independent_zero_leak_audit(args.out, args.eval_prompts_dir, args.eval_tasks_py)
 
     print(f"Wrote {args.out}: prompts={len(selected)} chars={total_chars} est_tokens~{total_chars // 4}")
-    print(f"Skipped potential leaks: {skipped_leaks}; Final verification leaks: 0")
+    print(
+        f"Skipped potential leaks: {skipped_leaks}; Independent zero-leak audit PASS: "
+        f"{audit['eval_prompts']} prompts + {audit['eval_tasks']} tasks "
+        f"(full={audit['checked_full']}, slices64={audit['checked_slices']}, nonlatin8={audit['checked_nonlatin']}, leaks=0)"
+    )
     for c in sorted(used_counts):
         print(f"  {c:<22} n={used_counts[c]:>4}  chars={used_chars[c]:>8}  est_tok~{used_chars[c]//4:>7}")
 

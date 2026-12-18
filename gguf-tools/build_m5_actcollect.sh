@@ -247,12 +247,43 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
 
     const char *max_sec_env = getenv("DS4_IMATRIX_MAX_SECONDS");
     const double max_sec = (max_sec_env && max_sec_env[0]) ? atof(max_sec_env) : 0.0;
+    const char *marker_lit = "===== DS4_IMATRIX_PROMPT";
+
+    /* Pre-count expected non-empty prompt blocks (read-only scan, no mutation) */
+    int expected_prompts = 0;
+    {
+        char *scan = dataset;
+        while (*scan) {
+            char *start = scan;
+            char *marker = imatrix_find_marker(dataset, scan, marker_lit);
+            if (marker) {
+                char *nl = strchr(marker, '\n');
+                if (!nl) break;
+                start = nl + 1;
+            } else if (expected_prompts != 0) {
+                break;
+            }
+            char *next = imatrix_find_marker(dataset, start, marker_lit);
+            char *end = next ? next : dataset + dataset_len;
+            char *p = start;
+            char *q = end;
+            while (p < q && isspace((unsigned char)*p)) p++;
+            while (q > p && isspace((unsigned char)q[-1])) q--;
+            if (p < q) expected_prompts++;
+            if (!next) break;
+            scan = next;
+        }
+    }
+    if (max_prompts > 0 && expected_prompts > max_prompts) expected_prompts = max_prompts;
+    fprintf(stderr, "ds4-actcollect: expected_prompts=%d (max_prompts=%d, max_tokens=%d, max_sec=%.0f)\n",
+            expected_prompts, max_prompts, max_tokens, max_sec);
+
     g_m5_act_on = true;
     bool ok = true;
+    int stopped_early = 0;
     int prompts_done = 0, tokens_done = 0;
     char err[256];
     char *cursor = dataset;
-    const char *marker_lit = "===== DS4_IMATRIX_PROMPT";
     const double t0 = m5_now_ms();
     while (ok && *cursor) {
         char *start = cursor;
@@ -266,8 +297,9 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
         }
         char *next = imatrix_find_marker(dataset, start, marker_lit);
         char *end = next ? next : dataset + dataset_len;
-        const char saved = *end;
-        char *prompt_text = imatrix_trim_block(start, end);
+        char *nul_pos = end;
+        char saved = *end;
+        char *prompt_text = imatrix_trim_block(start, end, &nul_pos, &saved);
         if (prompt_text[0] != '\0') {
             ds4_tokens prompt = {0};
             ds4_tokenize_rendered_chat(e, prompt_text, &prompt);
@@ -279,25 +311,27 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
                 if (ds4_session_sync(s, &prompt, err, sizeof(err)) != 0) {
                     fprintf(stderr, "\nds4-actcollect: prefill failed at prompt %d: %s\n", prompts_done + 1, err);
                     ok = false;
+                    stopped_early = 1;
                 } else {
                     prompts_done++;
                     tokens_done += prompt.len;
                     if (prompts_done % 25 == 0) {
                         const double el = (m5_now_ms() - t0) / 1000.0;
-                        fprintf(stderr, "ds4-actcollect: prompts=%d tokens=%d (%.1f tok/s, %.1fs)\n",
-                                prompts_done, tokens_done, el > 0 ? tokens_done / el : 0.0, el);
+                        fprintf(stderr, "ds4-actcollect: prompts=%d/%d tokens=%d (%.1f tok/s, %.1fs)\n",
+                                prompts_done, expected_prompts, tokens_done, el > 0 ? tokens_done / el : 0.0, el);
                     }
                 }
             }
             free(prompt.v);
         }
-        *end = saved;
+        *nul_pos = saved;
         if (!next) break;
         cursor = next;
         if (max_prompts > 0 && prompts_done >= max_prompts) break;
         if (max_tokens > 0 && tokens_done >= max_tokens) break;
         if (max_sec > 0.0 && (m5_now_ms() - t0) / 1000.0 >= max_sec) {
             fprintf(stderr, "ds4-actcollect: reached DS4_IMATRIX_MAX_SECONDS=%.0f\n", max_sec);
+            stopped_early = 1;
             break;
         }
     }
@@ -330,21 +364,21 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
         if (c < mn) mn = c;
         if (c > mx) mx = c;
     }
-    fprintf(stderr, "ds4-actcollect: DONE prompts=%d tokens=%d wall=%.1fs (%.1f tok/s) "
+    fprintf(stderr, "ds4-actcollect: DONE prompts=%d/%d tokens=%d stopped_early=%d wall=%.1fs (%.1f tok/s) "
             "coverage seen=%llu/%llu (%.2f%%) >=8:%llu (%.2f%%) >=32:%llu (%.2f%%) >=128:%llu (%.2f%%) min=%u max=%u\n",
-            prompts_done, tokens_done, el, el > 0 ? tokens_done / el : 0.0,
+            prompts_done, expected_prompts, tokens_done, stopped_early, el, el > 0 ? tokens_done / el : 0.0,
             (unsigned long long)seen, (unsigned long long)total_exp, 100.0 * seen / total_exp,
-            (unsigned long long)ge8, 100.0 * ge8 / total_exp,
-            (unsigned long long)ge32, 100.0 * ge32 / total_exp,
-            (unsigned long long)ge128, 100.0 * ge128 / total_exp, mn, mx);
+            (unsigned long long)ge8, (unsigned long long)ge8 / total_exp,
+            (unsigned long long)ge32, (unsigned long long)ge32 / total_exp,
+            (unsigned long long)ge128, (unsigned long long)ge128 / total_exp, mn, mx);
 
     /* Write meta.txt and counts */
     char mpath[4096];
     snprintf(mpath, sizeof(mpath), "%s/meta.txt", dump_dir);
     FILE *mf = fopen(mpath, "w");
     if (mf) {
-        fprintf(mf, "n_moe=%u\nn_expert=%u\nlatent_dim=%u\ntop_k=%u\nprompts=%d\ntokens=%d\n",
-                n_moe, NE, LD, K, prompts_done, tokens_done);
+        fprintf(mf, "n_moe=%u\nn_expert=%u\nlatent_dim=%u\ntop_k=%u\nprompts=%d\nexpected_prompts=%d\ntokens=%d\nmax_tokens=%d\nstopped_early=%d\n",
+                n_moe, NE, LD, K, prompts_done, expected_prompts, tokens_done, max_tokens, stopped_early);
         for (uint32_t k = 0; k < n_moe; k++) {
             fprintf(mf, "layer %u %u\n", k, moe_il[k]);
         }

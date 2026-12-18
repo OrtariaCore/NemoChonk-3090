@@ -616,6 +616,7 @@ __global__ void k_q3k_full_hessian_cd(
         int R, int K, int n_sweeps, int polish_scales) {
     extern __shared__ float sh_G[]; /* size K floats */
     __shared__ float  sh_scalar;
+    __shared__ float  sh_d_new;
     __shared__ int    sh_changed;
     __shared__ float  sh_u[QK_K];
     __shared__ double sh_num[QK_K];
@@ -687,7 +688,9 @@ __global__ void k_q3k_full_hessian_cd(
         if (polish_scales) {
             /* 1. Sub-scales s[b, g] in [-32, 31] */
             for (int b = 0; b < NB; b++) {
-                const float d_all = d_f16_bits_to_f32(hdr[b]);
+                if (tid == 0) sh_d_new = d_f16_bits_to_f32(hdr[b]);
+                __syncthreads();
+                const float d_all = sh_d_new;
                 if (!isfinite(d_all) || d_all == 0.0f) continue;
                 for (int g = 0; g < 16; g++) {
                     const int c0 = b * QK_K + g * 16;
@@ -742,7 +745,9 @@ __global__ void k_q3k_full_hessian_cd(
             /* 2. Super-scales d_all[b] (FP16) under exact full H! */
             for (int b = 0; b < NB; b++) {
                 const int c0 = b * QK_K;
-                const float d_old = d_f16_bits_to_f32(hdr[b]);
+                if (tid == 0) sh_d_new = d_f16_bits_to_f32(hdr[b]);
+                __syncthreads();
+                const float d_old = sh_d_new;
                 if (!isfinite(d_old) || d_old == 0.0f) continue;
                 /* Compute u[i] = s[b, i/16] * l[c0+i] across 256 threads! */
                 if (tid < QK_K) {
@@ -772,6 +777,7 @@ __global__ void k_q3k_full_hessian_cd(
                     double num = sh_num[0];
                     double den = sh_den[0];
                     float dd = 0.0f;
+                    float d_cur = d_old;
                     if (den > 1e-18 && isfinite(num) && isfinite(den)) {
                         uint16_t hd_new = d_f32_to_f16_bits(d_old + (float)(num / den));
                         if (hd_new != hdr[b]) {
@@ -780,17 +786,19 @@ __global__ void k_q3k_full_hessian_cd(
                             if (isfinite(d_new) && ddd * (-2.0 * num + ddd * den) < -1e-12) {
                                 hdr[b] = hd_new;
                                 dd = d_new - d_old;
+                                d_cur = d_new;
                             }
                         }
                     }
                     sh_scalar = dd;
+                    sh_d_new = d_cur;
                 }
                 __syncthreads();
                 const float dd = sh_scalar;
                 if (dd != 0.0f) {
+                    const float d_new = sh_d_new;
                     if (tid < QK_K) {
                         /* Recompute Qr exactly as CPU ds4q_dequantize_q3_k_row: (d_all * s) * l */
-                        float d_new = d_f16_bits_to_f32(hdr[b]);
                         float dj_new = d_new * (float)sr[b * 16 + (tid >> 4)];
                         Qr[c0 + tid] = dj_new * (float)lr[c0 + tid];
                     }
