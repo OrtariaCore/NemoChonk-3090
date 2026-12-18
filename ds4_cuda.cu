@@ -3472,22 +3472,34 @@ extern "C" int ds4_gpu_m5_expert_swap(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *d
                                      scr_up, scr_dn, scr_n, n, vslot, ram_up, ram_dn, 1, 0);
 }
 
-/* Fill free VRAM slots from RAM (no write-back). */
-extern "C" int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
-                                      uint64_t up_bytes, uint64_t dn_bytes,
-                                      uint32_t n, const int32_t *vslot,
-                                      void *const *ram_up, void *const *ram_dn) {
+/* Fill free or scratch VRAM slots from RAM (H2D only, no D2D/D2H write-back). */
+extern "C" int ds4_gpu_m5_expert_fill_ex(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                         uint64_t up_bytes, uint64_t dn_bytes,
+                                         uint32_t n, const int32_t *vslot,
+                                         void *const *ram_up, void *const *ram_dn,
+                                         int need_raw_sync, int defer_compute_wait) {
     if (!n) return 1;
     if (!m5_swap_streams_init()) return 0;
+    if (need_raw_sync && g_m5_swap_batch &&
+        cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[(g_m5_swap_batch - 1u) & 1u], 0) != cudaSuccess) return 0;
     char *up = (char *)up_pool->ptr, *dn = (char *)dn_pool->ptr;
     for (uint32_t i = 0; i < n; i++) {
         const uint64_t v = (uint64_t)vslot[i];
         if (cudaMemcpyAsync(up + v * up_bytes, ram_up[i], up_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess ||
             cudaMemcpyAsync(dn + v * dn_bytes, ram_dn[i], dn_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess) return 0;
     }
+    if (defer_compute_wait) return 1;
     const uint32_t h = g_m5_swap_batch++ & 1u;
     if (cudaEventRecord(g_m5_h2d_ev[h], g_m5_h2d_stream) != cudaSuccess) return 0;
     return cuda_ok(cudaStreamWaitEvent((cudaStream_t)0, g_m5_h2d_ev[h], 0), "m5 fill wait");
+}
+
+extern "C" int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                      uint64_t up_bytes, uint64_t dn_bytes,
+                                      uint32_t n, const int32_t *vslot,
+                                      void *const *ram_up, void *const *ram_dn) {
+    return ds4_gpu_m5_expert_fill_ex(up_pool, dn_pool, up_bytes, dn_bytes,
+                                     n, vslot, ram_up, ram_dn, 1, 0);
 }
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {

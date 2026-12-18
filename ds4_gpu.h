@@ -112,6 +112,11 @@ int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            uint64_t up_bytes, uint64_t dn_bytes,
                            uint32_t n, const int32_t *vslot,
                            void *const *ram_up, void *const *ram_dn);
+int ds4_gpu_m5_expert_fill_ex(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                              uint64_t up_bytes, uint64_t dn_bytes,
+                              uint32_t n, const int32_t *vslot,
+                              void *const *ram_up, void *const *ram_dn,
+                              int need_raw_sync, int defer_compute_wait);
 int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes);
 int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                           const ds4_gpu_tensor *src, uint64_t src_offset,
