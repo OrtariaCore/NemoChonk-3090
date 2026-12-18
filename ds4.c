@@ -75037,9 +75037,17 @@ static int m5_ram_job_cmp(const void *a, const void *b) {
     return x < y ? -1 : (x > y ? 1 : 0);
 }
 
+/* Set by the session before m5_graph_alloc: when MTP speculation is off, the
+ * MTP layer's routed experts are never read, so the RAM tier does not load them
+ * (saves 512 experts of pinned RAM; DS4_M5_RAM_MTP=1 forces them in). */
+static bool g_m5_ram_skip_mtp = false;
+
 static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t T) {
     const uint32_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
     const uint32_t n_layers = g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
+    const bool skip_mtp = g_m5_ram_skip_mtp && !(getenv("DS4_M5_RAM_MTP") && atoi(getenv("DS4_M5_RAM_MTP")) > 0);
+    if (skip_mtp && w->m5_mtp_up_exps)
+        fprintf(stderr, "ds4: Mistral 5 RAM tier: MTP off, MTP-layer experts not loaded\n");
     const double t0 = m5_now_ms();
     /* keys in default order: expert-major interleave across layers */
     uint32_t n_keys = 0;
@@ -75052,7 +75060,7 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
             unsigned a, b;
             while (fscanf(f, "%u %u%*[^\n]", &a, &b) == 2) {
                 if (a >= n_layers || b >= NE) continue;
-                const bool valid = (a < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(a) : (w->m5_mtp_up_exps != NULL);
+                const bool valid = (a < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(a) : (w->m5_mtp_up_exps != NULL && !skip_mtp);
                 if (!valid || seen[(size_t)a * NE + b]) continue;
                 seen[(size_t)a * NE + b] = 1;
                 keys[n_keys++] = (int32_t)((a << 16) | b);
@@ -75063,7 +75071,7 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
     }
     for (uint32_t e = 0; e < NE; e++) {
         for (uint32_t il = 0; il < n_layers; il++) {
-            const bool valid = (il < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(il) : (w->m5_mtp_up_exps != NULL);
+            const bool valid = (il < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(il) : (w->m5_mtp_up_exps != NULL && !skip_mtp);
             if (!valid || seen[(size_t)il * NE + e]) continue;
             keys[n_keys++] = (int32_t)((il << 16) | e);
         }
@@ -75170,6 +75178,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     memset(g, 0, sizeof(*g));
     if (ctx_cap == 0) ctx_cap = 1u;
     if (cap_tokens == 0) cap_tokens = 1u;
+    if (getenv("DS4_M5_MEMDBG")) fprintf(stderr, "ds4: memdbg graph alloc start: free %.0f MiB\n", ds4_gpu_tier_free_vram(0)/1048576.0);
     if (cap_tokens > ctx_cap) cap_tokens = ctx_cap;
     if (logit_rows == 0) logit_rows = 1u;
     if (DS4_N_NEXTN_PREDICT > 0 && logit_rows < 2u) logit_rows = 2u;
@@ -75256,6 +75265,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         }
     }
 
+    if (getenv("DS4_M5_MEMDBG")) fprintf(stderr, "ds4: memdbg after KV: free %.0f MiB\n", ds4_gpu_tier_free_vram(0)/1048576.0);
     g->token_ids     = m5_alloc_i32(T);
     g->R             = m5_alloc_f32(T * WR * E);
     g->R_in          = m5_alloc_f32(T * WR * E);
@@ -75294,6 +75304,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
          g->ffn_h && g->router_logits && g->top_idx && g->top_w && g->tp_idx && g->tp_w &&
          g->latent && g->routed_acc && g->routed_norm && g->moe_h && g->logits && g->argmax_id && g->d_pos0;
 
+    if (getenv("DS4_M5_MEMDBG")) fprintf(stderr, "ds4: memdbg after buffers (T=%u): free %.0f MiB\n", (unsigned)T, ds4_gpu_tier_free_vram(0)/1048576.0);
     if (ok && g->ssd_streaming) {
         const uint64_t stage_bytes = (uint64_t)K * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes);
         g->ssd_up_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
@@ -75327,6 +75338,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             g->ssd_lru_next[s] = -1;
         }
         for (size_t i = 0; i < n_ssd_layers * NE; i++) g->ssd_layer_slot[i] = -1;
+        if (getenv("DS4_M5_MEMDBG")) fprintf(stderr, "ds4: memdbg after expert pool: free %.0f MiB\n", ds4_gpu_tier_free_vram(0)/1048576.0);
         ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
         if (ok && getenv("DS4_M5_RAM_TIER") && atoi(getenv("DS4_M5_RAM_TIER")) > 0) {
             free(g->ssd_slots_host);
@@ -81851,6 +81863,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             if (ctx_size > 65536 && cap > long_cap) cap = long_cap;
         }
         if (cap > (uint32_t)ctx_size) cap = (uint32_t)ctx_size;
+        g_m5_ram_skip_mtp = !e->glm_mtp;
         if (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u,
                             e->ssd_streaming, e->ssd_streaming_cache_experts,
                             e->ssd_streaming_cache_bytes)) {
