@@ -59,7 +59,8 @@ Regex utilisée (`work/mid/pattern.txt`) :
   - les 225 Q4_K et les 667 F32 sont identiques à D ;
   - 6 piles d'experts Q3_K (blk.5, blk.22, MTP) sont identiques à D ;
   - `ALL OK: True`.
-- Disque : 121 Go libres après conversion. E n'a pas été supprimé.
+- Disque : 121 Go libres après conversion, E encore présent ; je n'ai rien supprimé.
+- **Attention :** à 10:20, E (`nano-q8d-up_q3k-dn_mxfp4.gguf`, 47 Go) **n'est plus sur le disque** (168 Go libres). Il a été retiré entre 09:38 et 10:20 par autre chose que cette session. A, D et D8 sont intacts.
 
 ## 3. Tableau de synthèse
 
@@ -221,4 +222,4 @@ Variantes :
 5. D8 refusait ≥ 6600 slots parce qu'un cache F16 des shared experts Q8_0 (1,36 Gio de VRAM), que les noyaux mistral5 ne lisent jamais, ne laissait que 16,7 Gio pour le pool. La session pc32 était alors descendue à 5000, avec trop d'experts à épingler en RAM, d'où l'OOM.
 6. Avec `DS4_CUDA_NO_Q8_F16_CACHE=1` (sortie identique), D8 tient : 6800 slots, RSS 20,0 à 20,7 Gio, 70 / 63 / 60 tok/s, prefill 290 à 320 tok/s en CLI (490 via le serveur).
 7. **Recommandation PC 3090 + 32 Go : D8 + `DS4_CUDA_NO_Q8_F16_CACHE=1`, 6800 slots à 8K (6500 à 32K)**. Le serveur a été vérifié sous plafond : 71 tok/s, 19,9 Gio.
-8. D-sélectif reste l'alternative pour les longs prompts (prefill 1,4 à 1,5× plus rapide) ou pour 1,2 Gio de RAM en moins ; E n'a pas été supprimé (121 Go libres).
+8. D-sélectif reste l'alternative pour les longs prompts (prefill 1,4 à 1,5× plus rapide) ou pour 1,2 Gio de RAM en moins. Attention : E a disparu du disque entre 09:38 et 10:20, sans que cette session l'ait supprimé.
