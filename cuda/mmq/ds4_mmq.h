@@ -711,6 +711,7 @@ int ds4_mmq_mxfp4_moe_down_sum6_vec(
 // Q3_K routed-expert entries (Mistral 5 3-bit experts). Same contracts as the
 // Q4_K / MXFP4 entries above; backed by the vendored ggml Q3_K vec_dot / mmq.
 void ds4_mmq_set_moe_xmap(const int32_t *dev_map);
+void ds4_mmq_set_moe_ncols_max(int max_cols);
 int ds4_mmq_q3_K_moe(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,
                      int M, int K, int n_tokens, int n_experts, int n_expert_used, cudaStream_t stream);
 int ds4_mmq_q3_K_moe_vec(const void *W, const float *X_f32, const int32_t *ids, float *out_f32,

@@ -4394,7 +4394,25 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
     const int nwarps    = mmq_get_nwarps_host(cc, warp_size);
 
-    const int mmq_x_max = get_mmq_x_max_host(cc);
+    int mmq_x_max = get_mmq_x_max_host(cc);
+    if (args.ids_dst != nullptr && args.nchannels_y > 1) {
+        /* Sparse MoE: pick a tile width matched to average tokens/expert rather than
+         * the single hottest expert (avoiding 4-8x wasted Tensor Core compute). */
+        static int moe_x_env = -2;
+        if (moe_x_env == -2) {
+            const char *e = getenv("DS4_MMQ_MOE_X");
+            moe_x_env = (e && *e) ? atoi(e) : 0;
+        }
+        int cap = moe_x_env;
+        if (cap <= 0) {
+            const int64_t avg = (args.ncols_dst + args.nchannels_y - 1) / args.nchannels_y;
+            if (avg <= 12)      cap = 16;
+            else if (avg <= 24) cap = 32;
+            else if (avg <= 48) cap = 64;
+            else                cap = mmq_x_max;
+        }
+        if (cap >= 8 && cap < mmq_x_max) mmq_x_max = cap;
+    }
     const int mmq_y = get_mmq_y_host(cc);
 
     int mmq_x_best  = 0;

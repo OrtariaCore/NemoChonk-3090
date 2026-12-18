@@ -299,6 +299,163 @@ __global__ void conv1d_silu_kernel(float *out, float *hist, float *hist_snap_t0,
     for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = hbuf[j];
 }
 
+/* 7b. Parallel prefill conv1d + SiLU (T > 8, no snapshot): 8 tokens per thread across grid.y */
+__global__ void conv1d_silu_prefill_kernel(float *out, const float *hist, const float *x,
+        const float *cw, uint32_t T, uint32_t C, uint32_t K) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t0 = blockIdx.y * 8u;
+    if (c >= C || t0 >= T) return;
+    const uint32_t t1 = (t0 + 8u < T) ? (t0 + 8u) : T;
+    const uint32_t ht = K > 1u ? K - 1u : 0u;
+    float wc[8];
+    const float *wptr = cw + (uint64_t)c * K;
+    for (uint32_t j = 0; j < K; j++) wc[j] = wptr[j];
+    float hbuf[8];
+    for (uint32_t j = 0; j < ht; j++) {
+        const int32_t src_t = (int32_t)t0 - (int32_t)ht + (int32_t)j;
+        hbuf[j] = src_t < 0 ? hist[(uint64_t)(src_t + (int32_t)ht) * C + c]
+                            : x[(uint64_t)src_t * C + c];
+    }
+    for (uint32_t t = t0; t < t1; t++) {
+        const float cur = x[(uint64_t)t * C + c];
+        float acc = 0.0f;
+        for (uint32_t j = 0; j < ht; j++) acc += hbuf[j] * wc[j];
+        acc += cur * wc[ht];
+        out[(uint64_t)t * C + c] = siluf(acc);
+        for (uint32_t j = 0; j + 1u < ht; j++) hbuf[j] = hbuf[j + 1u];
+        if (ht > 0) hbuf[ht - 1u] = cur;
+    }
+}
+
+__global__ void conv1d_hist_update_kernel(float *hist, const float *x, uint32_t T, uint32_t C, uint32_t K) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const uint32_t ht = K > 1u ? K - 1u : 0u;
+    if (ht == 0) return;
+    float tmp[8];
+    for (uint32_t j = 0; j < ht; j++) {
+        const int32_t src_t = (int32_t)T - (int32_t)ht + (int32_t)j;
+        tmp[j] = src_t < 0 ? hist[(uint64_t)(src_t + (int32_t)ht) * C + c]
+                           : x[(uint64_t)src_t * C + c];
+    }
+    for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = tmp[j];
+}
+
+/* 8b. High-occupancy register-resident GDP scan for qk_d == 128, v_d % 16 == 0.
+ * Block: (16 dv-cols, 8 dk-slices of 16) = 128 threads. Each thread keeps only 16
+ * floats of S in registers (zero local-memory spills) and accesses S_buf coalesced
+ * along dv. Grid: (v_heads, v_d / 16) = 96 blocks on Nano (full 82-SM occupancy). */
+__global__ void __launch_bounds__(128, 4) gdp_scan_fast128_kernel(
+        float * __restrict__ o_out, float * __restrict__ S_buf, float * __restrict__ S_snap_t0,
+        const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+        const float * __restrict__ dec_raw, const float * __restrict__ beta_raw,
+        const float * __restrict__ a_log, const float * __restrict__ dt_bias,
+        uint32_t T, uint32_t qk_heads, uint32_t v_heads,
+        uint32_t v_d, uint32_t nh, float decay_lb, uint32_t snap_steps) {
+    const uint32_t hv = blockIdx.x;
+    const uint32_t tx = threadIdx.x; /* 0..15: dv within tile */
+    const uint32_t ty = threadIdx.y; /* 0..7: dk slice of 16 */
+    const uint32_t tid = ty * 16u + tx; /* 0..127 */
+    const uint32_t dv = blockIdx.y * 16u + tx;
+    const uint32_t dk0 = ty * 16u;
+    if (hv >= v_heads || dv >= v_d) return;
+
+    const uint32_t qk_d = 128u;
+    const uint32_t hqk = hv / (v_heads / qk_heads);
+    const uint32_t qk_dim = qk_heads * qk_d;
+    const uint32_t v_dim = v_heads * v_d;
+    const float q_scale = 0.08838834764831844f; /* rsqrtf(128.0f) */
+    const float a_exp = expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+
+    float *Sh = S_buf + (uint64_t)hv * qk_d * v_d;
+    float s[16];
+#pragma unroll
+    for (uint32_t r = 0; r < 16u; r++) {
+        s[r] = Sh[(uint64_t)(dk0 + r) * v_d + dv];
+    }
+
+    __shared__ float vec_sh[2][128];
+    __shared__ float norm_sh[2][4];
+    __shared__ float dot_sh[8][16];
+
+    uint32_t pb = 0u;
+    for (uint32_t t = 0; t < T; t++) {
+        /* 1. Decay gate */
+        float ld = -a_exp * softplusf(dec_raw[(uint64_t)t * v_heads + hv] + dt_b);
+        if (decay_lb < 0.0f && ld < decay_lb) ld = decay_lb;
+        const float alpha = expf(ld);
+#pragma unroll
+        for (uint32_t r = 0; r < 16u; r++) s[r] *= alpha;
+
+        /* 2. nh sequential Householder delta steps */
+        for (uint32_t step = 0; step < nh; step++) {
+            const float *kt = k + (uint64_t)t * nh * qk_dim + (uint64_t)(hqk * nh + step) * qk_d;
+            const float kv = kt[tid];
+            vec_sh[pb][tid] = kv;
+            float kn2 = kv * kv;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) kn2 += __shfl_xor_sync(0xffffffffu, kn2, off);
+            if ((tid & 31u) == 0u) norm_sh[pb][tid >> 5u] = kn2;
+            __syncthreads();
+
+            const float tot_kn2 = norm_sh[pb][0] + norm_sh[pb][1] + norm_sh[pb][2] + norm_sh[pb][3];
+            const float kinv = rsqrtf(tot_kn2 + 1e-6f);
+            float sk = 0.0f;
+#pragma unroll
+            for (uint32_t r = 0; r < 16u; r++) sk += s[r] * vec_sh[pb][dk0 + r];
+            dot_sh[ty][tx] = sk;
+            __syncthreads();
+
+            const float sk_tot = (dot_sh[0][tx] + dot_sh[1][tx] + dot_sh[2][tx] + dot_sh[3][tx] +
+                                  dot_sh[4][tx] + dot_sh[5][tx] + dot_sh[6][tx] + dot_sh[7][tx]) * kinv;
+            const float beta = sigmoidf(beta_raw[(uint64_t)t * nh * v_heads + (uint64_t)hv * nh + step]);
+            const float vt = v[(uint64_t)t * nh * v_dim + (uint64_t)(hv * nh + step) * v_d + dv];
+            const float delta_k = beta * (vt - sk_tot) * kinv;
+#pragma unroll
+            for (uint32_t r = 0; r < 16u; r++) s[r] += vec_sh[pb][dk0 + r] * delta_k;
+            pb ^= 1u;
+        }
+
+        /* 3. Query readout */
+        const float *qt = q + ((uint64_t)t * qk_dim + (uint64_t)hqk * qk_d);
+        const float qv = qt[tid];
+        vec_sh[pb][tid] = qv;
+        float qn2 = qv * qv;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) qn2 += __shfl_xor_sync(0xffffffffu, qn2, off);
+        if ((tid & 31u) == 0u) norm_sh[pb][tid >> 5u] = qn2;
+        __syncthreads();
+
+        const float tot_qn2 = norm_sh[pb][0] + norm_sh[pb][1] + norm_sh[pb][2] + norm_sh[pb][3];
+        const float qinv = rsqrtf(tot_qn2 + 1e-6f) * q_scale;
+        float acc = 0.0f;
+#pragma unroll
+        for (uint32_t r = 0; r < 16u; r++) acc += s[r] * vec_sh[pb][dk0 + r];
+        dot_sh[ty][tx] = acc;
+        __syncthreads();
+
+        if (ty == 0u) {
+            const float o_val = (dot_sh[0][tx] + dot_sh[1][tx] + dot_sh[2][tx] + dot_sh[3][tx] +
+                                 dot_sh[4][tx] + dot_sh[5][tx] + dot_sh[6][tx] + dot_sh[7][tx]) * qinv;
+            o_out[(uint64_t)t * v_dim + (uint64_t)hv * v_d + dv] = o_val;
+        }
+        if (t < snap_steps && S_snap_t0) {
+            float *Ssnap = S_snap_t0 + (uint64_t)t * v_heads * qk_d * v_d + (uint64_t)hv * qk_d * v_d;
+#pragma unroll
+            for (uint32_t r = 0; r < 16u; r++) {
+                Ssnap[(uint64_t)(dk0 + r) * v_d + dv] = s[r];
+            }
+        }
+        pb ^= 1u;
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < 16u; r++) {
+        Sh[(uint64_t)(dk0 + r) * v_d + dv] = s[r];
+    }
+}
+
 /* 8. Generalized Delta Product (GDP, n_h Householder steps) recurrent scan.
  * One block per v-head; one thread per dv column (blockDim.x = v_head_dim).
  * S[dk, dv] stays resident in registers across all T tokens! */
@@ -1891,6 +2048,16 @@ extern "C" int ds4_gpu_m5_conv1d_silu_tensor(
         (hist_snap_t0 && !m5_gpu::has_bytes(hist_snap_t0, (uint64_t)m5_snap_rows(n_tokens) * ht * channels * sizeof(float)))) return 0;
     const float *cw = (const float *)m5_gpu::weight_ptr(model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float));
     if (!cw) return 0;
+    if (n_tokens > 8u && !hist_snap_t0) {
+        const cudaStream_t stream = cuda_decode_stream();
+        dim3 grid((channels + 255u) / 256u, (n_tokens + 7u) / 8u);
+        m5_gpu::conv1d_silu_prefill_kernel<<<grid, 256, 0, stream>>>(
+            (float *)out->ptr, (const float *)hist->ptr, (const float *)x->ptr, cw,
+            n_tokens, channels, conv_k);
+        m5_gpu::conv1d_hist_update_kernel<<<(channels + 255u) / 256u, 256, 0, stream>>>(
+            (float *)hist->ptr, (const float *)x->ptr, n_tokens, channels, conv_k);
+        return m5_gpu::ok_launch("Mistral 5 conv1d_silu_prefill");
+    }
     m5_gpu::conv1d_silu_kernel<<<(channels + 255u) / 256u, 256, 0, cuda_decode_stream()>>>(
         (float *)out->ptr, (float *)hist->ptr,
         hist_snap_t0 ? (float *)hist_snap_t0->ptr : NULL,
@@ -1913,6 +2080,20 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
     if (!m5_gpu::has_bytes(o_out, (uint64_t)n_tokens * v_heads * v_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)m5_snap_rows(n_tokens) * v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
+    static int gdp_old = -1;
+    if (gdp_old < 0) gdp_old = getenv("DS4_M5_GDP_OLD") != NULL;
+    if (!gdp_old && qk_head_dim == 128u && (v_head_dim % 16u) == 0u) {
+        dim3 grid(v_heads, v_head_dim / 16u);
+        dim3 blk(16u, 8u);
+        m5_gpu::gdp_scan_fast128_kernel<<<grid, blk, 0, cuda_decode_stream()>>>(
+            (float *)o_out->ptr, (float *)S_buf->ptr,
+            S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
+            (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr,
+            (const float *)dec_raw->ptr, (const float *)beta_raw->ptr, al, db,
+            n_tokens, qk_heads, v_heads, v_head_dim, num_householder, decay_lower_bound,
+            m5_snap_rows(n_tokens));
+        return m5_gpu::ok_launch("Mistral 5 gdp_scan_fast128");
+    }
     m5_gpu::gdp_scan_kernel<<<v_heads, v_head_dim, 0, cuda_decode_stream()>>>(
         (float *)o_out->ptr, (float *)S_buf->ptr,
         S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
@@ -2266,6 +2447,13 @@ extern "C" void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offs
     g_m5_xmap_on = p != NULL;
 #else
     (void)map; (void)offset_elems;
+#endif
+}
+extern "C" void ds4_gpu_m5_set_moe_ncols_max(int max_cols) {
+#ifndef __HIP_PLATFORM_AMD__
+    ds4_mmq_set_moe_ncols_max(max_cols);
+#else
+    (void)max_cols;
 #endif
 }
 

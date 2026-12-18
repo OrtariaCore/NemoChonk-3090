@@ -64863,6 +64863,7 @@ typedef struct {
     int32_t        *ssd_slots_host;
     uint32_t        ssd_t_cap;     /* T capacity of ssd_slots_host/gpu; expert->slot map lives at [ssd_t_cap*K, +NE) */
     bool            ssd_xmap_ready; /* map uploaded for the current layer (prefill MMQ channel remap) */
+    uint32_t        ssd_xmap_max_tok; /* exact max tokens routed to any single expert in this chunk */
     uint8_t        *ssd_stage_buf;
     bool            ssd_stage_pinned;
     uint64_t        ssd_stage_cap;
@@ -75140,22 +75141,31 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         } else if (g->ram_tier) {
             ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
             g->ssd_xmap_ready = false;
+            g->ssd_xmap_max_tok = 0;
             static int xmap_off = -1;
             if (xmap_off < 0) xmap_off = getenv("DS4_M5_NO_XMAP") != NULL;
             if (ok && !xmap_off && T > 8u && g->tp_world != 2u) {
                 int32_t *xmap = slots + (size_t)g->ssd_t_cap * K;
+                uint32_t e_cnt_stack[1024];
+                uint32_t *e_cnt = NE <= 1024u ? e_cnt_stack : xmalloc((size_t)NE * sizeof(uint32_t));
                 memset(xmap, 0, NE * sizeof(int32_t));
+                memset(e_cnt, 0, NE * sizeof(uint32_t));
                 bool good = true;
+                uint32_t max_cnt = 1u;
                 for (uint32_t i = 0; i < total; i++) {
                     const int32_t e = top_idx[i];
                     if (e < 0) continue;
                     if ((uint32_t)e >= NE) { good = false; break; }
                     xmap[e] = slots[i];
+                    const uint32_t c = ++e_cnt[e];
+                    if (c > max_cnt) max_cnt = c;
                 }
+                if (e_cnt != e_cnt_stack) free(e_cnt);
                 if (good) {
                     ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, (uint64_t)g->ssd_t_cap * K * sizeof(int32_t),
                                                     xmap, (uint64_t)NE * sizeof(int32_t)) != 0;
                     g->ssd_xmap_ready = ok;
+                    g->ssd_xmap_max_tok = max_cnt;
                 }
             }
         } else {
@@ -75962,12 +75972,14 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                     /* Prefill: MMQ grid over the layer's NE experts (ids = router ids),
                      * weights fetched from the slot pool through the uploaded map. */
                     ds4_gpu_m5_set_moe_xmap(g->ssd_slots_gpu, (uint64_t)g->ssd_t_cap * K);
+                    ds4_gpu_m5_set_moe_ncols_max((int)g->ssd_xmap_max_tok);
                     ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                             g->top_idx, g->ssd_up_pool, l->ffn_up_exps->type,
                             T, NE, K, LD, FE, g_ds4_m5.sqrelu_clamp);
                     ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
                             g->top_idx, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
                             T, NE, K, FE, LD);
+                    ds4_gpu_m5_set_moe_ncols_max(0);
                     ds4_gpu_m5_set_moe_xmap(NULL, 0);
                 } else {
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,

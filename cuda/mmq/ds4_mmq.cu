@@ -1480,7 +1480,9 @@ extern "C" int ds4_mmq_mxfp4_dense(
 // ----------------------------------------------------------------------------
 
 static const int32_t *g_ds4_mmq_xmap = nullptr;
+static int g_ds4_mmq_moe_ncols_max = 0;
 extern "C" void ds4_mmq_set_moe_xmap(const int32_t *dev_map) { g_ds4_mmq_xmap = dev_map; }
+extern "C" void ds4_mmq_set_moe_ncols_max(int max_cols) { g_ds4_mmq_moe_ncols_max = max_cols; }
 
 namespace {
 
@@ -1691,6 +1693,12 @@ int ds4_mmq_moe_impl(
         }
     }
 
+    int64_t moe_ncols_max = (g_ds4_mmq_moe_ncols_max > 0 && (int64_t)g_ds4_mmq_moe_ncols_max < ne_get_rows)
+        ? (int64_t)g_ds4_mmq_moe_ncols_max
+        : (int64_t)n_tokens;
+    if (moe_ncols_max < 1) moe_ncols_max = 1;
+    if (moe_ncols_max > ne_get_rows) moe_ncols_max = ne_get_rows;
+
     const mmq_args args = {
         /*x=*/(const char *)W,
         /*type_x=*/type,
@@ -1715,7 +1723,7 @@ int ds4_mmq_moe_impl(
         /*stride_sample_y=*/s13_mmq,
         /*stride_sample_dst=*/0,
         /*use_stream_k=*/use_stream_k,
-        /*ncols_max=*/ne_get_rows,
+        /*ncols_max=*/moe_ncols_max,
         /*x_soa=*/x_soa,
         /*soa_blocks=*/soa_blocks,
     };
