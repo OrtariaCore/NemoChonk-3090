@@ -15,8 +15,8 @@
 4. **Éviction prefill** : score « distance cyclique jusqu'au retour de la couche + cycles manqués » au lieu du LRU. Défauts −68 à −77 % ; prefill ×1,76 à 8K, ×1,84 à 32K, ×1,47 à 64K. La sortie reste bit-identique, et le prefill reste vers 510–520 tok/s jusqu'à 128K.
 5. **KV MTP** : plus alloué sans `--mtp` (0,16 Gio en FP8, 0,63 Gio en FP32 à 256K, pour rien) ; `DS4_M5_MTP_KV=1` le remet.
 6. Sous 24G : 64K = 20,3 Gio / 521 tok/s / 56 tok/s ; 128K = 20,6 Gio / 510 / 56 ; 256K = 21,1 Gio / 482 / 51 (RSS / prefill / génération). Le mot de passe est retrouvé partout.
-7. Commande (§6) : `ds4-server … -c 262144 --ssd-streaming-cache-experts 6350` avec la config rapide du RAPPORT-PERF et `DS4_CUDA_NO_Q8_F16_CACHE=1`. Utiliser 6 150 slots si l'écran est sur la 3090.
-8. Limites : qualité FP8 mesurée sur 128 positions × 4 prompts (un écart typique de KLD environ 1,5 × FP16 hors du cas du mot de passe) ; pas de LRU mesuré à 128K/256K (temps GPU partagé) ; INT8 laissé en option car moins bon.
+7. Commande (§6) : `ds4-server … -c 262144 --ssd-streaming-cache-experts 6350` avec la config rapide du RAPPORT-PERF, mais **`DS4_M5_SEG_GRAPH=0`**, plus `DS4_CUDA_NO_Q8_F16_CACHE=1`. Utiliser 6 150 slots si l'écran est sur la 3090.
+8. **Bug trouvé, antérieur à ce chantier** : en serveur, les graphes par segment (`DS4_M5_SEG_GRAPH=1`) font planter le décodage (illegal memory access) dès la 2e requête après un long prompt. C'est reproduit en FP32/LRU ; contournement `SEG_GRAPH=0` (−1 % de vitesse), cause à isoler. Autres limites : qualité FP8 mesurée sur 4 × 128 positions ; LRU non mesuré au-delà de 64K.
 
 ## 1. KV FP8 (e4m3) + clés d'indexeur DSA FP8
 
@@ -207,20 +207,44 @@ Binaire : HEAD de `jarvis/m5-ctx` (`make -j6 cuda CUDA_ARCH=sm_86`). KV FP8, ind
 DS4_M5_RAM_TIER=1 \
 DS4_M5_HOTLIST=/home/leandro/models/nemochonk-ds4/work/perf/hotlist.txt \
 DS4_CUDA_END_STREAM_SYNC=1 \
-DS4_M5_SEG_GRAPH=1 \
+DS4_M5_SEG_GRAPH=0 \
 DS4_CUDA_NO_Q8_F16_CACHE=1 \
 ./ds4-server --cuda -m /home/leandro/models/nemochonk-ds4/nano-q8d-q3k.gguf -c 262144 \
   --ssd-streaming --ssd-streaming-cache-experts 6350 --host 127.0.0.1 --port 8080
 ```
 
-- Mêmes options avec `./ds4` pour la CLI ; c'est elle qui a produit les mesures du §4.
+- Mêmes options avec `./ds4` pour la CLI ; c'est elle qui a produit les mesures du §4. En CLI, `DS4_M5_SEG_GRAPH=1` fonctionne, mais le gain est faible.
+- **`DS4_M5_SEG_GRAPH=0` est obligatoire pour `ds4-server`** (voir ci-dessous).
 - Slots conseillés : 6 650 à 64K, 6 550 à 128K, 6 350 à 256K (moins 200 si l'écran est branché sur la carte).
 - Retour à l'ancien comportement :
   - `DS4_M5_KV=f32 DS4_M5_IDX=f32` : KV exact ;
   - `DS4_M5_PREFILL_EVICT=0` : LRU ;
   - `DS4_M5_MTP_KV=1` : KV de la couche MTP.
 
-*Vérification `ds4-server` à `-c 262144` : en attente du verrou GPU au moment de ce commit.*
+### Vérification `ds4-server` à `-c 262144` (M) : bug trouvé, contournement
+
+**S5 : commande ci-dessus, avec `DS4_M5_SEG_GRAPH=1`.**
+
+- Serveur prêt en 38 s. VmHWM 21,08 Gio, VRAM 23 978 Mio.
+- Requête courte (28 → 284 tokens) : décodage **66,8 tok/s**.
+- Requête suivante, prompt de 61 296 tokens : prefill **543 tok/s** (112,8 s).
+- Puis, **au premier token décodé : `illegal memory access` (CUDA), la requête échoue.**
+
+**Bissection S6** (`-c 73728`, une requête courte puis un prompt de 7,5K) :
+
+| variante | résultat |
+|---|---|
+| défaut (FP8 + nouvelle éviction + graphes par segment) | crash |
+| `DS4_M5_PREFILL_EVICT=0` (LRU) | crash |
+| `DS4_M5_KV=f32 DS4_M5_IDX=f32` (KV exact) | crash |
+| **`DS4_M5_SEG_GRAPH=0`** | **OK** (48 tokens, 55,9 tok/s à 7,5K) |
+
+- Le bug ne vient **ni du FP8 ni de l'éviction**. Il est dans les graphes CUDA par segment du décodage (`DS4_M5_SEG_GRAPH=1`, RAPPORT-PERF) quand le serveur enchaîne les requêtes : graphes capturés pendant une requête, puis rejoués après le prefill d'une autre.
+- La CLI n'est pas touchée : une seule séquence, et tous les runs du §4 sont OK.
+- Le contrôle serveur du RAPPORT-MID (`-c 8192`) n'avait pas vu le problème. La cause n'est pas encore isolée, faute de temps.
+- **Contournement livré : `DS4_M5_SEG_GRAPH=0` pour `ds4-server`.** Le coût est faible : 64,9 contre 64,4 tok/s sur une requête courte.
+
+*S7 (serveur 256K avec `DS4_M5_SEG_GRAPH=0`, requête courte + prompt 61K) : en attente du verrou GPU au moment de ce commit.*
 
 ## 7. Limites / incidents
 
