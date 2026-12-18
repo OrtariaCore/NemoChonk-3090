@@ -968,6 +968,300 @@ static void ds4q_write_q3_k_block_weighted(const float *x, uint8_t *y, const flo
     ds4q_q3_k_finish_block(x, y, L);
 }
 
+/* Optimized Q3_K block encoder (Lever 2):
+ * Directly minimizes sum_{j=0..15} sum_{i=0..15} w[16*j+i] * (x[16*j+i] - d_all * s_j * q_{j,i})^2
+ * over FP16 super-scale d_all, signed 6-bit sub-scales s_j in [-32, 31],
+ * and signed 3-bit quants q_{j,i} in [-4, 3].
+ *   opt_mode == 1: pure imatrix weights w = qw (exact diagonal Hessian MSE)
+ *   opt_mode == 2: mild weight blend w = qw * (sigma2 + x^2)^0.25
+ *   opt_mode == 3: llama.cpp blend w = qw * sqrt(sigma2 + x^2)
+ */
+static inline float ds4q_q3k_sub_err(const float *x, const float *w, float d) {
+    if (d == 0.0f) {
+        float err = 0.0f;
+        for (int i = 0; i < 16; i++) err += w[i] * x[i] * x[i];
+        return err;
+    }
+    const float id = 1.0f / d;
+    float err = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        int l = ds4q_nearest_int(x[i] * id);
+        if (l < -4) l = -4;
+        if (l > 3) l = 3;
+        const float diff = x[i] - d * (float)l;
+        err += w[i] * diff * diff;
+    }
+    return err;
+}
+
+static float ds4q_q3k_best_sub_scale(const float *x, const float *w, float *out_wq2) {
+    float amax = 0.0f;
+    float sum_w = 0.0f, sum_wx2 = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        const float ax = fabsf(x[i]);
+        if (ax > amax) amax = ax;
+        sum_w += w[i];
+        sum_wx2 += w[i] * x[i] * x[i];
+    }
+    if (amax < DS4Q_GROUP_MAX_EPS || sum_wx2 <= 0.0f || sum_w <= 0.0f) {
+        *out_wq2 = 0.0f;
+        return 0.0f;
+    }
+    const float rms = sqrtf(sum_wx2 / sum_w);
+    /* Candidate positive magnitudes covering both weighted-RMS scale (handles
+     * low-importance outliers!) and max-abs scale (standard range). */
+    float cands[11];
+    static const float rms_mult[7] = { 0.32f, 0.42f, 0.52f, 0.64f, 0.78f, 0.96f, 1.20f };
+    for (int k = 0; k < 7; k++) cands[k] = rms * rms_mult[k];
+    cands[7]  = amax / 4.4f;
+    cands[8]  = amax / 3.7f;
+    cands[9]  = amax / 3.1f;
+    cands[10] = amax / 2.5f;
+
+    float best_score = -1.0f;
+    float best_scale = 0.0f;
+    float best_wq2 = 0.0f;
+
+    for (int k = 0; k < 11; k++) {
+        const float d0 = cands[k];
+        if (d0 < DS4Q_GROUP_MAX_EPS) continue;
+        for (int sgn = 0; sgn < 2; sgn++) {
+            const float inv_d = (sgn == 0 ? 1.0f : -1.0f) / d0;
+            float sum_wxq = 0.0f, sum_wq2 = 0.0f;
+            for (int i = 0; i < 16; i++) {
+                int l = ds4q_nearest_int(x[i] * inv_d);
+                if (l < -4) l = -4;
+                if (l > 3) l = 3;
+                const float wi = w[i];
+                sum_wxq += wi * x[i] * (float)l;
+                sum_wq2 += wi * (float)(l * l);
+            }
+            if (sum_wq2 > 0.0f) {
+                const float sc = (sum_wxq * sum_wxq) / sum_wq2;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_scale = sum_wxq / sum_wq2;
+                    best_wq2 = sum_wq2;
+                }
+            }
+        }
+    }
+
+    /* 2 Lloyd-Max refinement steps on the winning scale */
+    for (int it = 0; it < 2 && fabsf(best_scale) > DS4Q_GROUP_MAX_EPS; it++) {
+        const float inv_d = 1.0f / best_scale;
+        float sum_wxq = 0.0f, sum_wq2 = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            int l = ds4q_nearest_int(x[i] * inv_d);
+            if (l < -4) l = -4;
+            if (l > 3) l = 3;
+            const float wi = w[i];
+            sum_wxq += wi * x[i] * (float)l;
+            sum_wq2 += wi * (float)(l * l);
+        }
+        if (sum_wq2 <= 0.0f) break;
+        const float sc = (sum_wxq * sum_wxq) / sum_wq2;
+        if (sc > best_score * (1.0f + 1e-6f)) {
+            best_score = sc;
+            best_scale = sum_wxq / sum_wq2;
+            best_wq2 = sum_wq2;
+        } else {
+            break;
+        }
+    }
+
+    *out_wq2 = best_wq2;
+    return best_scale;
+}
+
+static inline int ds4q_q3k_best_sub_int_scale(const float *x, const float *w, float d_all,
+                                              float target_scale, int rad, float *out_err) {
+    int s0 = 0;
+    if (fabsf(d_all) > DS4Q_GROUP_MAX_EPS) {
+        float fs = target_scale / d_all;
+        if (fs > 31.0f) fs = 31.0f;
+        if (fs < -32.0f) fs = -32.0f;
+        s0 = ds4q_nearest_int(fs);
+    }
+    int best_s = s0;
+    float best_e = ds4q_q3k_sub_err(x, w, d_all * (float)s0);
+
+    /* Local neighborhood around s0 */
+    const int lo = DS4Q_MAX(-32, s0 - rad);
+    const int hi = DS4Q_MIN(31, s0 + rad);
+    for (int s = lo; s <= hi; s++) {
+        if (s == s0) continue;
+        const float e = ds4q_q3k_sub_err(x, w, d_all * (float)s);
+        if (e < best_e) { best_e = e; best_s = s; }
+    }
+    /* Also check negated neighborhood (flips -4/+3 asymmetry!) */
+    const int ns0 = DS4Q_MAX(-32, DS4Q_MIN(31, -s0));
+    const int nlo = DS4Q_MAX(-32, ns0 - 1);
+    const int nhi = DS4Q_MIN(31, ns0 + 1);
+    for (int s = nlo; s <= nhi; s++) {
+        if (s >= lo && s <= hi) continue;
+        const float e = ds4q_q3k_sub_err(x, w, d_all * (float)s);
+        if (e < best_e) { best_e = e; best_s = s; }
+    }
+    *out_err = best_e;
+    return best_s;
+}
+
+static void ds4q_write_q3_k_block_opt(const float *x, uint8_t *y, const float *quant_weights, int opt_mode) {
+    float w[QK_K];
+    float deltas[16];
+    float sw[16];
+    int8_t Ls_init[16];
+
+    float sumx2 = 0.0f;
+    for (int i = 0; i < QK_K; i++) sumx2 += x[i] * x[i];
+    if (sumx2 <= 0.0f) {
+        memset(y, 0, 110);
+        return;
+    }
+    const float sigma2 = 2.0f * sumx2 / (float)QK_K;
+    if (quant_weights) {
+        if (opt_mode == 1) {
+            memcpy(w, quant_weights, QK_K * sizeof(float));
+        } else if (opt_mode == 2) {
+            for (int i = 0; i < QK_K; i++) w[i] = quant_weights[i] * sqrtf(sqrtf(sigma2 + x[i] * x[i]));
+        } else {
+            for (int i = 0; i < QK_K; i++) w[i] = quant_weights[i] * sqrtf(sigma2 + x[i] * x[i]);
+        }
+    } else {
+        for (int i = 0; i < QK_K; i++) w[i] = x[i] * x[i] + 1e-12f;
+    }
+
+    for (int j = 0; j < 16; j++) {
+        deltas[j] = ds4q_q3k_best_sub_scale(x + 16 * j, w + 16 * j, &sw[j]);
+    }
+
+    /* Initial super-scale via exact second-order weighted scale quantizer */
+    const float d_init = ds4q_make_qx_quants(16, 32, deltas, Ls_init, sw);
+    if (fabsf(d_init) < DS4Q_GROUP_MAX_EPS) {
+        memset(y, 0, 110);
+        return;
+    }
+
+    /* Search candidate super-scales (including sign flip) on TRUE weighted block MSE */
+    static const float d_mults[9] = { 1.00f, -1.00f, 0.88f, 0.94f, 1.06f, 1.14f, 0.80f, 1.24f, -0.94f };
+    float best_total_err = FLT_MAX;
+    uint16_t best_hd = ds4q_f32_to_f16(d_init);
+    int best_s[16];
+    memset(best_s, 0, sizeof(best_s));
+
+    for (int m = 0; m < 9; m++) {
+        const uint16_t hd = ds4q_f32_to_f16(d_init * d_mults[m]);
+        const float d_all = ds4q_f16_to_f32(hd);
+        if (fabsf(d_all) < DS4Q_GROUP_MAX_EPS) continue;
+        float tot_e = 0.0f;
+        int cur_s[16];
+        for (int j = 0; j < 16; j++) {
+            float ej;
+            cur_s[j] = ds4q_q3k_best_sub_int_scale(x + 16 * j, w + 16 * j, d_all, deltas[j], 2, &ej);
+            tot_e += ej;
+            if (tot_e >= best_total_err) break;
+        }
+        if (tot_e < best_total_err) {
+            best_total_err = tot_e;
+            best_hd = hd;
+            memcpy(best_s, cur_s, sizeof(cur_s));
+        }
+    }
+
+    /* Alternating coordinate descent: closed-form d_all <-> per-subblock s_j */
+    for (int it = 0; it < 4; it++) {
+        const float d_cur = ds4q_f16_to_f32(best_hd);
+        if (fabsf(d_cur) < DS4Q_GROUP_MAX_EPS) break;
+        double num = 0.0, den = 0.0;
+        for (int j = 0; j < 16; j++) {
+            const int sj = best_s[j];
+            if (sj == 0) continue;
+            const float dj = d_cur * (float)sj;
+            const float idj = 1.0f / dj;
+            const float *xj = x + 16 * j;
+            const float *wj = w + 16 * j;
+            double s_wxq = 0.0, s_wq2 = 0.0;
+            for (int i = 0; i < 16; i++) {
+                int l = ds4q_nearest_int(xj[i] * idj);
+                if (l < -4) l = -4;
+                if (l > 3) l = 3;
+                const double wi = (double)wj[i];
+                s_wxq += wi * (double)xj[i] * (double)l;
+                s_wq2 += wi * (double)(l * l);
+            }
+            num += (double)sj * s_wxq;
+            den += (double)(sj * sj) * s_wq2;
+        }
+        if (!(den > 0.0)) break;
+        const uint16_t new_hd = ds4q_f32_to_f16((float)(num / den));
+        const float new_d = ds4q_f16_to_f32(new_hd);
+        if (fabsf(new_d) < DS4Q_GROUP_MAX_EPS) break;
+
+        float tot_e = 0.0f;
+        int cur_s[16];
+        for (int j = 0; j < 16; j++) {
+            float ej;
+            cur_s[j] = ds4q_q3k_best_sub_int_scale(x + 16 * j, w + 16 * j, new_d, new_d * (float)best_s[j], 2, &ej);
+            tot_e += ej;
+        }
+        if (tot_e < best_total_err * (1.0f - 1e-6f)) {
+            best_total_err = tot_e;
+            best_hd = new_hd;
+            memcpy(best_s, cur_s, sizeof(cur_s));
+        } else {
+            break;
+        }
+    }
+
+    /* Pack exact block_q3_K: hmask[32], qs[64], scales[12], f16 d */
+    uint8_t *sc_out = y + 96;
+    memset(sc_out, 0, 12);
+    for (int j = 0; j < 16; j++) ds4q_q3_k_pack_scale(sc_out, j, best_s[j] + 32);
+    memcpy(y + 108, &best_hd, sizeof(best_hd));
+
+    int8_t L[QK_K];
+    const float d_all = ds4q_f16_to_f32(best_hd);
+    for (int j = 0; j < 16; j++) {
+        const float dj = d_all * (float)best_s[j];
+        if (dj == 0.0f) {
+            for (int i = 0; i < 16; i++) L[16 * j + i] = 4;
+        } else {
+            const float idj = 1.0f / dj;
+            for (int i = 0; i < 16; i++) {
+                int l = ds4q_nearest_int(x[16 * j + i] * idj);
+                if (l < -4) l = -4;
+                if (l > 3) l = 3;
+                L[16 * j + i] = (int8_t)(l + 4);
+            }
+        }
+    }
+    uint8_t *hmask = y;
+    memset(hmask, 0, QK_K / 8);
+    int m = 0;
+    uint8_t hm = 1;
+    for (int j = 0; j < QK_K; j++) {
+        if (L[j] > 3) {
+            hmask[m] |= hm;
+            L[j] -= 4;
+        }
+        if (++m == QK_K / 8) { m = 0; hm <<= 1; }
+    }
+    uint8_t *qs = y + 32;
+    for (int j = 0; j < QK_K; j += 128) {
+        for (int l = 0; l < 32; l++) {
+            qs[j / 4 + l] = (uint8_t)(L[j + l] | (L[j + l + 32] << 2) |
+                                      (L[j + l + 64] << 4) | (L[j + l + 96] << 6));
+        }
+    }
+}
+
+static int ds4q_q3k_opt_mode(void) {
+    const char *s = getenv("DS4Q_Q3K_OPT");
+    if (!s || !s[0]) return 0;
+    return atoi(s);
+}
+
 static int ds4q_q3k_weighted_mode(void) {
     static int mode = -1;
     if (mode < 0) {
@@ -983,13 +1277,16 @@ static size_t ds4q_quantize_q3_k(const float *src, void *dst, int64_t start,
     const int64_t start_row = start / ncols;
     uint8_t *out = (uint8_t *)dst + (size_t)start_row * row_size;
     const int64_t blocks_per_row = ncols / QK_K;
+    const int opt_mode = ds4q_q3k_opt_mode();
     const bool weighted = quant_weights || ds4q_q3k_weighted_mode();
     for (int64_t row = 0; row < nrows; row++) {
         const float *xrow = src + start + (size_t)row * (size_t)ncols;
         for (int64_t b = 0; b < blocks_per_row; b++) {
             uint8_t *block = out + (size_t)row * row_size + (size_t)b * 110;
             const float *x = xrow + (size_t)b * QK_K;
-            if (weighted) {
+            if (opt_mode > 0) {
+                ds4q_write_q3_k_block_opt(x, block, quant_weights ? quant_weights + (size_t)b * QK_K : NULL, opt_mode);
+            } else if (weighted) {
                 ds4q_write_q3_k_block_weighted(x, block, quant_weights ? quant_weights + (size_t)b * QK_K : NULL);
             } else {
                 ds4q_write_q3_k_block_ref(x, block);
