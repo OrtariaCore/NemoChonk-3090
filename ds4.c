@@ -74532,6 +74532,80 @@ static void *m5_ssd_pread_worker(void *arg) {
 }
 #endif
 
+#ifndef __APPLE__
+/* Chunked parallel miss reads (DS4_M5_SSD_CHUNK_KB=N, N>0): every miss's up and
+ * down rows are split into N KiB pieces and read by up to DS4_M5_SSD_THREADS
+ * (default 8) threads, so a single miss per layer still keeps several reads in
+ * flight instead of two serial queue-depth-1 preads. */
+typedef struct {
+    const m5_ssd_pread_ctx *c;
+    uint64_t chunk;
+    uint32_t n_units;
+    uint32_t chunks_up;
+    uint32_t chunks_dn;
+    uint32_t worker_id;
+    uint32_t n_workers;
+    int      failed;
+} m5_ssd_chunk_ctx;
+
+static void *m5_ssd_chunk_worker(void *arg) {
+    m5_ssd_chunk_ctx *k = (m5_ssd_chunk_ctx *)arg;
+    const m5_ssd_pread_ctx *c = k->c;
+    const uint32_t per_job = k->chunks_up + k->chunks_dn;
+    for (uint32_t u = k->worker_id; u < k->n_units; u += k->n_workers) {
+        const uint32_t idx = u / per_job;
+        uint32_t part = u % per_job;
+        const uint32_t e = c->jobs[idx].expert;
+        const uint64_t dst_slot = c->use_job_idx ? (uint64_t)idx : (uint64_t)c->jobs[idx].victim;
+        uint8_t *dst; uint64_t src, total;
+        if (part < k->chunks_up) {
+            dst = c->up_pool_ptr + dst_slot * c->up_bytes;
+            src = c->up_base + (uint64_t)e * c->up_bytes;
+            total = c->up_bytes;
+        } else {
+            part -= k->chunks_up;
+            dst = c->dn_pool_ptr + dst_slot * c->dn_bytes;
+            src = c->dn_base + (uint64_t)e * c->dn_bytes;
+            total = c->dn_bytes;
+        }
+        const uint64_t off = (uint64_t)part * k->chunk;
+        const uint64_t n = total - off < k->chunk ? total - off : k->chunk;
+        if (!m5_ssd_pread_exact(c->fd, dst + off, n, src + off)) { k->failed = 1; break; }
+    }
+    return NULL;
+}
+
+/* Returns -1 when chunked mode is disabled, else 1 on success / 0 on failure. */
+static int m5_ssd_read_chunked(const m5_ssd_pread_ctx *base) {
+    static int64_t chunk_kb = -1;
+    static uint32_t n_threads = 8;
+    if (chunk_kb < 0) {
+        const char *s = getenv("DS4_M5_SSD_CHUNK_KB");
+        chunk_kb = s ? atoll(s) : 0;
+        const char *t = getenv("DS4_M5_SSD_THREADS");
+        if (t && atoi(t) > 0) n_threads = (uint32_t)atoi(t) > 32u ? 32u : (uint32_t)atoi(t);
+    }
+    if (chunk_kb <= 0) return -1;
+    m5_ssd_chunk_ctx k0;
+    k0.c = base;
+    k0.chunk = (uint64_t)chunk_kb * 1024u;
+    k0.chunks_up = (uint32_t)((base->up_bytes + k0.chunk - 1) / k0.chunk);
+    k0.chunks_dn = (uint32_t)((base->dn_bytes + k0.chunk - 1) / k0.chunk);
+    k0.n_units = base->n_jobs * (k0.chunks_up + k0.chunks_dn);
+    const uint32_t nw = k0.n_units < n_threads ? k0.n_units : n_threads;
+    pthread_t th[32];
+    m5_ssd_chunk_ctx k[32];
+    for (uint32_t w = 0; w < nw; w++) {
+        k[w] = k0; k[w].worker_id = w; k[w].n_workers = nw; k[w].failed = 0;
+        if (w > 0) pthread_create(&th[w], NULL, m5_ssd_chunk_worker, &k[w]);
+    }
+    m5_ssd_chunk_worker(&k[0]);
+    for (uint32_t w = 1; w < nw; w++) pthread_join(th[w], NULL);
+    for (uint32_t w = 0; w < nw; w++) if (k[w].failed) return 0;
+    return 1;
+}
+#endif
+
 /* Populate GPU LRU expert cache slots for layer `il` given `top_idx[T*K]`,
  * then upload the slot indices into `g->ssd_slots_gpu`.
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
@@ -74677,7 +74751,16 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             uint8_t *stage_up = g->ssd_stage_buf;
             uint8_t *stage_dn = g->ssd_stage_buf + (uint64_t)n_miss * up_bytes;
 #ifndef __APPLE__
-            if (n_miss > 1u) {
+            m5_ssd_pread_ctx chunk_base = {
+                .fd = g->ssd_fd, .up_base = up_base, .dn_base = dn_base,
+                .up_bytes = up_bytes, .dn_bytes = dn_bytes,
+                .up_pool_ptr = stage_up, .dn_pool_ptr = stage_dn,
+                .jobs = misses, .n_jobs = n_miss, .use_job_idx = 1,
+            };
+            const int chunked = m5_ssd_read_chunked(&chunk_base);
+            if (chunked >= 0) {
+                if (!chunked) ok = false;
+            } else if (n_miss > 1u) {
                 const uint32_t nw = n_miss < 8u ? n_miss : 8u;
                 pthread_t th[8];
                 m5_ssd_pread_ctx ctx[8];
