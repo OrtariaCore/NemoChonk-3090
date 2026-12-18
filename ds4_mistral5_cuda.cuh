@@ -256,7 +256,11 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     }
     size_t alloc_bytes = 4u * 1024u * 1024u;
     if (alloc_bytes < need_bytes) alloc_bytes = need_bytes;
-    if (g_ptr[dev]) { (void)cudaFree(g_ptr[dev]); g_ptr[dev] = NULL; g_cap[dev] = 0; }
+    /* Never free the previous buffer: decode segment graphs (DS4_M5_SEG_GRAPH) captured
+     * during an earlier request bake its address, and a later long prefill grows the
+     * scratch -> replay on freed memory (illegal address on the first decoded token in
+     * ds4-server). The retired buffer is small (decode-sized, >= 4 MiB) and stays valid. */
+    g_ptr[dev] = NULL; g_cap[dev] = 0;
     float *p = NULL;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || !p) { (void)cudaGetLastError(); return NULL; }
     g_ptr[dev] = p;
