@@ -2961,14 +2961,15 @@ int ds4_mmq_moe_vec_impl(
     const int col_cap = get_mmvq_mmid_max_batch(type, ggml_cuda_highest_compiled_arch(cc));
 
     if (exact_4warp && n_tokens > 1) {
-        /* Single batched launch of the 4-warp ncols_dst=1 kernel over grid.z = n_tokens:
-         * bit-identical K-reduction order to T=1 decode, with full GPU parallelism. */
-        mul_mat_vec_q_switch_type(
+        /* Exact multi-token MoE matching T=1 mul_mat_vec_q K-reduction order
+         * (fast 1-warp __fadd_rn MoE kernel when blocks_per_row_x <= nwarps*blocks_per_iter,
+         * else 4-warp grid.z = n_tokens). */
+        mul_mat_vec_q_moe_exact_switch_type(
             /*vx=*/W, /*type_x=*/type,
             /*vy=*/(const void *)src1_q8_1_ptr,
-            /*ids=*/ids, /*fusion=*/fusion,
+            /*ids=*/ids,
             /*dst=*/out_f32,
-            /*ncols_x=*/K, /*nrows_x=*/M, /*ncols_dst=*/1,
+            /*ncols_x=*/K, /*nrows_x=*/M, /*ncols_dst=*/n_tokens,
             /*stride_row_x=*/(int)s01_row,
             /*stride_col_y=*/(int)s12_y,
             /*stride_col_dst=*/(int)s2_dst,
@@ -2978,15 +2979,11 @@ int ds4_mmq_moe_vec_impl(
             /*stride_channel_x=*/(int)s02_chan,
             /*stride_channel_y=*/(int)s11_y,
             /*stride_channel_dst=*/(int)s1_dst,
-            /*nsamples_x=*/1, /*nsamples_dst=*/n_tokens,
-            /*stride_sample_x=*/0,
-            /*stride_sample_y=*/(int)s12_y,
-            /*stride_sample_dst=*/(int)s2_dst,
             /*ids_stride=*/ids_stride, stream);
 
         err = cudaGetLastError();
         if (err != cudaSuccess) {
-            fprintf(stderr, "%s: exact 4-warp mul_mat_vec_q_switch_type failed: %s\n",
+            fprintf(stderr, "%s: exact mul_mat_vec_q_moe_exact failed: %s\n",
                     tag, cudaGetErrorString(err));
             return -3;
         }
