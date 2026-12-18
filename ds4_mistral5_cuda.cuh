@@ -204,6 +204,28 @@ __global__ void rmsnorm_kernel(float *out, const float *x, const float *w,
     }
 }
 
+/* 4b. Fused 2-way RMSNorm + concat into [T, 2*D]: out[t, 0..D-1] = rmsnorm(x0[t], w0),
+ * out[t, D..2D-1] = rmsnorm(x1[t], w1). Used for batched MTP KV prefill and MTP decode. */
+__global__ void rmsnorm_cat_kernel(float *out_cat, const float *x0, const float *x1,
+        const float *w0, const float *w1, uint32_t T, uint32_t D, float eps) {
+    const uint32_t t = blockIdx.x;
+    const uint32_t half = blockIdx.y; /* 0 or 1 */
+    if (t >= T) return;
+    __shared__ float sh_sum[8];
+    const float *xt = (half ? x1 : x0) + (uint64_t)t * D;
+    const float *wt = half ? w1 : w0;
+    float *yt = out_cat + (uint64_t)t * (2u * D) + (uint64_t)half * D;
+    float ss = 0.0f;
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = xt[d];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss, sh_sum) / (float)D + eps);
+    for (uint32_t d = threadIdx.x; d < D; d += blockDim.x) {
+        yt[d] = xt[d] * inv * wt[d];
+    }
+}
+
 /* 5. LayerNorm with bias */
 __global__ void layernorm_kernel(float *out, const float *x,
         const float *g, const float *b,
@@ -828,6 +850,75 @@ __global__ void __launch_bounds__(256) dsa_scores_tiled_kernel(float *scores, co
     }
 }
 
+/* 11a'''. Multi-token decode/verify DSA score pass (TT = 1..4, IH = 4, ID = 128):
+ * Loads each 64-key tile of idx_k ONCE into shared memory and dots against all TT
+ * query tokens in the exact same sequential d=0..127 and head 0..3 order as
+ * dsa_scores_tiled_kernel (100% bit-identical to T=1). Early exits before loading Q. */
+template<int IM, int TT>
+__global__ void __launch_bounds__(256) dsa_scores_dec_multi_kernel(float *scores, const float *qi, const float *wi,
+        const void *idx_k, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t top_k, uint32_t stride) {
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_max = pos0 + (uint32_t)TT;
+    if (seq_max <= top_k) return;
+    if (blockIdx.x * M5_DSA_TK >= seq_max) return;
+    __shared__ float sh_k[M5_DSA_TK][129];
+    __shared__ float sh_q[TT][4][129];
+    const uint32_t tid = threadIdx.x;
+#pragma unroll
+    for (int tt = 0; tt < TT; tt++) {
+        const float *qt = qi + (uint64_t)tt * 512u;
+        for (uint32_t i = tid; i < 512u; i += 256u) sh_q[tt][i >> 7][i & 127u] = qt[i];
+    }
+    const uint32_t kl = tid >> 2;
+    const uint32_t ih = tid & 3u;
+    float w_h[TT];
+#pragma unroll
+    for (int tt = 0; tt < TT; tt++) w_h[tt] = wi[(uint64_t)tt * 4u + ih];
+    __syncthreads();
+    for (uint32_t j0 = blockIdx.x * M5_DSA_TK; j0 < seq_max; j0 += gridDim.x * M5_DSA_TK) {
+        const uint32_t nk = (seq_max - j0) < M5_DSA_TK ? (seq_max - j0) : M5_DSA_TK;
+        for (uint32_t i = tid; i < nk * 32u; i += 256u) {
+            const float4 v = m5_idxk_ld4<IM>(idx_k, j0 + (i >> 5), i & 31u);
+            const uint32_t r = i >> 5, c = (i & 31u) * 4u;
+            sh_k[r][c] = v.x; sh_k[r][c + 1] = v.y; sh_k[r][c + 2] = v.z; sh_k[r][c + 3] = v.w;
+        }
+        __syncthreads();
+        float dotp[TT];
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++) dotp[tt] = 0.0f;
+        if (kl < nk) {
+            const float *krow = sh_k[kl];
+            for (uint32_t d = 0; d < 128u; d++) {
+                const float kv = krow[d];
+#pragma unroll
+                for (int tt = 0; tt < TT; tt++) dotp[tt] += sh_q[tt][ih][d] * kv;
+            }
+        }
+#pragma unroll
+        for (int tt = 0; tt < TT; tt++) {
+            const float dp = dotp[tt];
+            const float d1 = __shfl_down_sync(0xffffffffu, dp, 1);
+            const float d2 = __shfl_down_sync(0xffffffffu, dp, 2);
+            const float d3 = __shfl_down_sync(0xffffffffu, dp, 3);
+            const float wh = w_h[tt];
+            const float w1 = __shfl_down_sync(0xffffffffu, wh, 1);
+            const float w2 = __shfl_down_sync(0xffffffffu, wh, 2);
+            const float w3 = __shfl_down_sync(0xffffffffu, wh, 3);
+            const uint32_t seq_len = pos0 + (uint32_t)tt + 1u;
+            if (ih == 0 && kl < nk && seq_len > top_k && j0 + kl < seq_len) {
+                float s = 0.0f;
+                if (dp > 0.0f) s += wh * dp;
+                if (d1 > 0.0f) s += w1 * d1;
+                if (d2 > 0.0f) s += w2 * d2;
+                if (d3 > 0.0f) s += w3 * d3;
+                scores[(uint64_t)tt * stride + j0 + kl] = s;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 
 /* 11a''. Prefill DSA score pass: 8 tokens x 64 keys x 4 heads per 256-thread
  * block, so each staged key tile is reused by 8 query tokens (8x less L2
@@ -1051,14 +1142,23 @@ __global__ void __launch_bounds__(1024) dsa_topk_big_kernel(int32_t *sel, const 
     const float *sc = scores + (uint64_t)t * stride;
     const uint32_t tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5u;
     const uint32_t nthr = blockDim.x, nw = nthr >> 5u;
-    __shared__ uint32_t hist[256];
+    /* 3-pass radix select (11 + 11 + 10 bits = 32 bits): 25% fewer passes and 8x less
+     * histogram atomic contention than 4x8-bit, bit-identical threshold & emission. */
+    __shared__ uint32_t hist[2048];
     __shared__ uint32_t sh_prefix, sh_need;
     if (tid == 0) { sh_prefix = 0u; sh_need = top_k; }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (uint32_t i = tid; i < 256u; i += nthr) hist[i] = 0u;
+    const int shifts[3] = { 21, 10, 0 };
+    const uint32_t nbins_arr[3] = { 2048u, 2048u, 1024u };
+    const uint32_t bmasks[3] = { 0x7ffu, 0x7ffu, 0x3ffu };
+    const uint32_t pmasks[3] = { 0u, ~0u << 21, ~0u << 10 };
+    for (int pass = 0; pass < 3; pass++) {
+        const int shift = shifts[pass];
+        const uint32_t nbins = nbins_arr[pass];
+        const uint32_t bmask = bmasks[pass];
+        const uint32_t mask = pmasks[pass];
+        for (uint32_t i = tid; i < nbins; i += nthr) hist[i] = 0u;
         __syncthreads();
         const uint32_t prefix = sh_prefix;
-        const uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
         for (uint32_t j0 = 0; j0 < seq_len; j0 += 4u * nthr) {
             uint32_t u[4];
 #pragma unroll
@@ -1070,18 +1170,19 @@ __global__ void __launch_bounds__(1024) dsa_topk_big_kernel(int32_t *sel, const 
             for (uint32_t k = 0; k < 4u; k++) {
                 const uint32_t j = j0 + k * nthr + tid;
                 const bool in = j < seq_len && (u[k] & mask) == prefix;
-                const uint32_t bin = in ? ((u[k] >> shift) & 0xffu) : 0x100u;
+                const uint32_t bin = in ? ((u[k] >> shift) & bmask) : 0x1000u;
                 const uint32_t peers = __match_any_sync(0xffffffffu, bin);
                 if (in && lane == (uint32_t)(__ffs(peers) - 1)) atomicAdd(&hist[bin], (uint32_t)__popc(peers));
             }
         }
         __syncthreads();
         if (wid == 0) {
-            /* lane l owns bins 255-8l .. 248-8l (descending) */
+            /* lane l owns (nbins/32) descending bins */
+            const uint32_t per_lane = nbins >> 5u;
             const uint32_t need = sh_need;
+            const uint32_t top_bin = (nbins - 1u) - per_lane * lane;
             uint32_t s = 0u;
-#pragma unroll
-            for (uint32_t b = 0; b < 8u; b++) s += hist[255u - 8u * lane - b];
+            for (uint32_t b = 0; b < per_lane; b++) s += hist[top_bin - b];
             uint32_t incl = s;
 #pragma unroll
             for (uint32_t o = 1; o < 32u; o <<= 1) {
@@ -1091,8 +1192,8 @@ __global__ void __launch_bounds__(1024) dsa_topk_big_kernel(int32_t *sel, const 
             const uint32_t excl = incl - s;
             if (excl < need && need <= incl) {
                 uint32_t nd = need - excl;
-                for (uint32_t b = 0; b < 8u; b++) {
-                    const uint32_t bin = 255u - 8u * lane - b;
+                for (uint32_t b = 0; b < per_lane; b++) {
+                    const uint32_t bin = top_bin - b;
                     const uint32_t c = hist[bin];
                     if (c < nd) nd -= c;
                     else { sh_prefix = prefix | (bin << shift); sh_need = nd; break; }
@@ -1597,6 +1698,323 @@ __global__ void __launch_bounds__(128, 2) attn_mqa_prefill_tc_kernel(
 #else
     (void)out; (void)q; (void)kv_k; (void)kv_v; (void)sel; (void)T; (void)pos0_arg; (void)d_pos0; (void)dsa_top_k;
 #endif
+}
+
+/* 12b-tc-dec. Split-K Shared-KV Ampere Tensor-Core MQA decode/verify kernel (T <= 4,
+ * n_heads == 16, n_kv_heads == 1, head_dim == 256).
+ * Launches SPLIT=32 blocks per token (32..128 blocks saturating all 82 SMs on RTX 3090),
+ * shares each BK=32 K/V tile across all 16 Q heads (16x less KV traffic than attn_dec3),
+ * and produces bit-identical results across T=1 base decode and T=2..4 MTP verify. */
+#define M5_ATTN_DEC_SPLIT 32u
+template<typename KVT>
+__global__ void __launch_bounds__(128, 2) attn_mqa_dec_splitk_tc_kernel(
+        float * __restrict__ part_o, float * __restrict__ part_ml,
+        const float * __restrict__ q,
+        const KVT * __restrict__ kv_k, const KVT * __restrict__ kv_v,
+        const int32_t * __restrict__ sel,
+        uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t dsa_top_k) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t split = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T || split >= M5_ATTN_DEC_SPLIT) return;
+    const uint32_t tid  = threadIdx.x; /* 0..127 */
+    const uint32_t warp = tid >> 5u;   /* 0..3 */
+    const uint32_t lane = tid & 31u;   /* 0..31 */
+    const uint32_t gid  = lane >> 2u;  /* 0..7 */
+    const uint32_t tg   = lane & 3u;   /* 0..3 */
+
+    const uint32_t head_dim = 256u;
+    const uint32_t row = m5_kv_row<KVT>(head_dim, 1u);
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const bool sparse = sel != NULL && seq_len > dsa_top_k;
+    const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
+    const uint32_t first_c0 = split * 32u;
+    if (first_c0 >= n_iter) {
+        if (tid < 16u) {
+            const uint64_t ml_idx = (((uint64_t)t * M5_ATTN_DEC_SPLIT + split) * 16u + tid) * 2u;
+            part_ml[ml_idx + 0] = -3.4e38f;
+            part_ml[ml_idx + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const float q_scale = 0.0625f; /* rsqrtf(256.0f) */
+    const int32_t *sel_t = sel ? (sel + (uint64_t)t * dsa_top_k) : NULL;
+
+    __shared__ __half  sh_Q[16][264];
+    __shared__ __half  sh_KV[32][264];
+    __shared__ float   sh_S[16][32];
+    __shared__ __half  sh_P[16][40];
+    __shared__ float   sh_kscale[32];
+    __shared__ int32_t sh_pos[32];
+    __shared__ float   sh_rescale[16];
+
+    const float *qt = q + (uint64_t)t * 16u * head_dim;
+    for (uint32_t idx = tid; idx < 16u * 64u; idx += 128u) {
+        const uint32_t h = idx >> 6u;
+        const uint32_t d4 = (idx & 63u) << 2u;
+        const float4 q4 = *(const float4 *)(qt + h * head_dim + d4);
+        sh_Q[h][d4 + 0] = __float2half(q4.x * q_scale);
+        sh_Q[h][d4 + 1] = __float2half(q4.y * q_scale);
+        sh_Q[h][d4 + 2] = __float2half(q4.z * q_scale);
+        sh_Q[h][d4 + 3] = __float2half(q4.w * q_scale);
+    }
+
+    float m_run[4] = { -3.4e38f, -3.4e38f, -3.4e38f, -3.4e38f };
+    float l_run[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float o0[8], o1[8], o2[8], o3[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) { o0[nt] = 0.0f; o1[nt] = 0.0f; o2[nt] = 0.0f; o3[nt] = 0.0f; }
+
+    __syncthreads();
+
+    for (uint32_t c0 = first_c0; c0 < n_iter; c0 += M5_ATTN_DEC_SPLIT * 32u) {
+        const uint32_t cn = (n_iter - c0) < 32u ? (n_iter - c0) : 32u;
+
+        if (tid < 32u) {
+            int32_t pos = -1;
+            float ks = 0.0f;
+            if (tid < cn) {
+                const uint32_t it = c0 + tid;
+                const int32_t p = sparse ? sel_t[it] : (int32_t)it;
+                if (p >= 0 && (uint32_t)p < seq_len) {
+                    pos = p;
+                    ks = m5_kv_rs<KVT>(kv_k, p, row, head_dim, 0u);
+                }
+            }
+            sh_pos[tid] = pos;
+            sh_kscale[tid] = ks;
+        }
+        __syncthreads();
+
+        {
+            const uint32_t j = tid >> 2u;
+            const uint32_t d0 = (tid & 3u) << 6u;
+            const int32_t pos = sh_pos[j];
+            if (pos >= 0) {
+                const KVT *kj = kv_k + (uint64_t)pos * row + d0;
+                if constexpr (sizeof(KVT) == 1) {
+                    const uint32_t *kj4 = (const uint32_t *)kj;
+                    __half *dst = &sh_KV[j][d0];
+#pragma unroll
+                    for (int u = 0; u < 16; u++) {
+                        const uint32_t pack = kj4[u];
+                        if constexpr (m5_is_u8<KVT>::val) {
+                            const uint32_t b0 = pack & 0xffu;
+                            const uint32_t b1 = (pack >> 8) & 0xffu;
+                            const uint32_t b2 = (pack >> 16) & 0xffu;
+                            const uint32_t b3 = pack >> 24;
+                            dst[u * 4 + 0] = __ushort_as_half((uint16_t)(((b0 & 0x80u) << 8) | ((b0 & 0x7fu) << 7)));
+                            dst[u * 4 + 1] = __ushort_as_half((uint16_t)(((b1 & 0x80u) << 8) | ((b1 & 0x7fu) << 7)));
+                            dst[u * 4 + 2] = __ushort_as_half((uint16_t)(((b2 & 0x80u) << 8) | ((b2 & 0x7fu) << 7)));
+                            dst[u * 4 + 3] = __ushort_as_half((uint16_t)(((b3 & 0x80u) << 8) | ((b3 & 0x7fu) << 7)));
+                        } else {
+                            dst[u * 4 + 0] = __float2half((float)(int8_t)(pack & 0xffu));
+                            dst[u * 4 + 1] = __float2half((float)(int8_t)((pack >> 8) & 0xffu));
+                            dst[u * 4 + 2] = __float2half((float)(int8_t)((pack >> 16) & 0xffu));
+                            dst[u * 4 + 3] = __float2half((float)(int8_t)(pack >> 24));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 64; u++) sh_KV[j][d0 + u] = __float2half(m5_kv_ld<KVT>(kj + u));
+                }
+            } else {
+                uint4 *dst4 = (uint4 *)&sh_KV[j][d0];
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int u = 0; u < 8; u++) dst4[u] = z;
+            }
+        }
+        __syncthreads();
+
+        float c0_s = 0.0f, c1_s = 0.0f, c2_s = 0.0f, c3_s = 0.0f;
+        const uint32_t k_row_b = warp * 8u + (lane & 7u);
+        const uint32_t k_col_off_b = ((lane >> 3u) & 1u) * 8u;
+        const uint32_t q_row_a = lane & 15u;
+        const uint32_t q_col_off_a = (lane >> 4u) * 8u;
+#pragma unroll
+        for (uint32_t k = 0; k < 256u; k += 16u) {
+            uint32_t a0, a1, a2, a3, b0, b1;
+            const uint32_t a_addr = (uint32_t)__cvta_generic_to_shared(&sh_Q[q_row_a][k + q_col_off_a]);
+            const uint32_t b_addr = (uint32_t)__cvta_generic_to_shared(&sh_KV[k_row_b][k + k_col_off_b]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(a_addr));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                : "=r"(b0), "=r"(b1) : "r"(b_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0_s), "+f"(c1_s), "+f"(c2_s), "+f"(c3_s)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+
+        const uint32_t col0 = warp * 8u + tg * 2u;
+        const uint32_t col1 = col0 + 1u;
+        const float ks0 = sh_kscale[col0];
+        const float ks1 = sh_kscale[col1];
+        const bool v0 = sh_pos[col0] >= 0;
+        const bool v1 = sh_pos[col1] >= 0;
+        sh_S[gid][col0]      = v0 ? (c0_s * ks0) : -3.4e38f;
+        sh_S[gid][col1]      = v1 ? (c1_s * ks1) : -3.4e38f;
+        sh_S[gid + 8u][col0] = v0 ? (c2_s * ks0) : -3.4e38f;
+        sh_S[gid + 8u][col1] = v1 ? (c3_s * ks1) : -3.4e38f;
+        __syncthreads();
+
+        const bool lane_valid = sh_pos[lane] >= 0;
+#pragma unroll
+        for (uint32_t hi = 0; hi < 4u; hi++) {
+            const uint32_t h = warp * 4u + hi;
+            const float s = sh_S[h][lane];
+            float tmax = s;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, off));
+            const float m_old = m_run[hi];
+            const float m_new = fmaxf(m_old, tmax);
+            const float resc = (m_new > -3.0e37f) ? expf(m_old - m_new) : 0.0f;
+            const float p = (lane_valid && m_new > -3.0e37f) ? expf(s - m_new) : 0.0f;
+            float l_tile = p;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) l_tile += __shfl_xor_sync(0xffffffffu, l_tile, off);
+            m_run[hi] = m_new;
+            l_run[hi] = l_run[hi] * resc + l_tile;
+            sh_P[h][lane] = __float2half(p);
+            if (lane == 0u) sh_rescale[h] = resc;
+        }
+
+        {
+            const uint32_t j = tid >> 2u;
+            const uint32_t d0 = (tid & 3u) << 6u;
+            const int32_t pos = sh_pos[j];
+            if (pos >= 0) {
+                const KVT *vj = kv_v + (uint64_t)pos * row + d0;
+                const float vrs = m5_kv_rs<KVT>(kv_v, pos, row, head_dim, 0u);
+                if constexpr (sizeof(KVT) == 1) {
+                    const uint32_t *vj4 = (const uint32_t *)vj;
+                    __half *dst = &sh_KV[j][d0];
+#pragma unroll
+                    for (int u = 0; u < 16; u++) {
+                        const uint32_t pack = vj4[u];
+                        if constexpr (m5_is_u8<KVT>::val) {
+                            const uint32_t b0 = pack & 0xffu;
+                            const uint32_t b1 = (pack >> 8) & 0xffu;
+                            const uint32_t b2 = (pack >> 16) & 0xffu;
+                            const uint32_t b3 = pack >> 24;
+                            dst[u * 4 + 0] = __float2half(__half2float(__ushort_as_half((uint16_t)(((b0 & 0x80u) << 8) | ((b0 & 0x7fu) << 7)))) * vrs);
+                            dst[u * 4 + 1] = __float2half(__half2float(__ushort_as_half((uint16_t)(((b1 & 0x80u) << 8) | ((b1 & 0x7fu) << 7)))) * vrs);
+                            dst[u * 4 + 2] = __float2half(__half2float(__ushort_as_half((uint16_t)(((b2 & 0x80u) << 8) | ((b2 & 0x7fu) << 7)))) * vrs);
+                            dst[u * 4 + 3] = __float2half(__half2float(__ushort_as_half((uint16_t)(((b3 & 0x80u) << 8) | ((b3 & 0x7fu) << 7)))) * vrs);
+                        } else {
+                            dst[u * 4 + 0] = __float2half((float)(int8_t)(pack & 0xffu) * vrs);
+                            dst[u * 4 + 1] = __float2half((float)(int8_t)((pack >> 8) & 0xffu) * vrs);
+                            dst[u * 4 + 2] = __float2half((float)(int8_t)((pack >> 16) & 0xffu) * vrs);
+                            dst[u * 4 + 3] = __float2half((float)(int8_t)(pack >> 24) * vrs);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 64; u++) sh_KV[j][d0 + u] = __float2half(m5_kv_ld<KVT>(vj + u) * vrs);
+                }
+            } else {
+                uint4 *dst4 = (uint4 *)&sh_KV[j][d0];
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+                for (int u = 0; u < 8; u++) dst4[u] = z;
+            }
+        }
+        __syncthreads();
+
+        const float r_top = sh_rescale[gid];
+        const float r_bot = sh_rescale[gid + 8u];
+#pragma unroll
+        for (int nt = 0; nt < 8; nt++) {
+            o0[nt] *= r_top; o1[nt] *= r_top;
+            o2[nt] *= r_bot; o3[nt] *= r_bot;
+        }
+
+#pragma unroll
+        for (uint32_t k = 0; k < 32u; k += 16u) {
+            uint32_t a0, a1, a2, a3;
+            const uint32_t a_addr = (uint32_t)__cvta_generic_to_shared(&sh_P[q_row_a][k + q_col_off_a]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(a_addr));
+            const uint32_t v_row = k + (lane & 15u);
+#pragma unroll
+            for (int nt = 0; nt < 8; nt++) {
+                const uint32_t v_col = warp * 64u + (uint32_t)nt * 8u;
+                uint32_t b0, b1;
+                const uint32_t b_addr = (uint32_t)__cvta_generic_to_shared(&sh_KV[v_row][v_col]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                    : "=r"(b0), "=r"(b1) : "r"(b_addr));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(o0[nt]), "+f"(o1[nt]), "+f"(o2[nt]), "+f"(o3[nt])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0u) {
+#pragma unroll
+        for (uint32_t hi = 0; hi < 4u; hi++) {
+            const uint32_t h = warp * 4u + hi;
+            const uint64_t ml_idx = (((uint64_t)t * M5_ATTN_DEC_SPLIT + split) * 16u + h) * 2u;
+            part_ml[ml_idx + 0] = m_run[hi];
+            part_ml[ml_idx + 1] = l_run[hi];
+        }
+    }
+    float *po_top = part_o + (((uint64_t)t * M5_ATTN_DEC_SPLIT + split) * 16u + gid) * head_dim;
+    float *po_bot = part_o + (((uint64_t)t * M5_ATTN_DEC_SPLIT + split) * 16u + gid + 8u) * head_dim;
+#pragma unroll
+    for (int nt = 0; nt < 8; nt++) {
+        const uint32_t col = warp * 64u + (uint32_t)nt * 8u + tg * 2u;
+        po_top[col + 0] = o0[nt];
+        po_top[col + 1] = o1[nt];
+        po_bot[col + 0] = o2[nt];
+        po_bot[col + 1] = o3[nt];
+    }
+#else
+    (void)part_o; (void)part_ml; (void)q; (void)kv_k; (void)kv_v; (void)sel;
+    (void)T; (void)pos0_arg; (void)d_pos0; (void)dsa_top_k;
+#endif
+}
+
+__global__ void __launch_bounds__(256) attn_mqa_dec_reduce_kernel(
+        float * __restrict__ out,
+        const float * __restrict__ part_o,
+        const float * __restrict__ part_ml,
+        uint32_t T) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t d = threadIdx.x; /* 0..255 */
+    if (t >= T || h >= 16u) return;
+    __shared__ float sh_w[M5_ATTN_DEC_SPLIT];
+    __shared__ float sh_l[M5_ATTN_DEC_SPLIT];
+    __shared__ float sh_inv_l;
+    if (d < M5_ATTN_DEC_SPLIT) {
+        const uint64_t ml_idx = (((uint64_t)t * M5_ATTN_DEC_SPLIT + d) * 16u + h) * 2u;
+        const float m = part_ml[ml_idx + 0];
+        const float l = part_ml[ml_idx + 1];
+        float m_max = (l > 0.0f) ? m : -3.4e38f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, off));
+        const float w = (l > 0.0f && m_max > -3.0e37f) ? expf(m - m_max) : 0.0f;
+        float l_tot = l * w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) l_tot += __shfl_xor_sync(0xffffffffu, l_tot, off);
+        sh_w[d] = w;
+        sh_l[d] = l;
+        if (d == 0u) sh_inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    const float *po_base = part_o + ((uint64_t)t * M5_ATTN_DEC_SPLIT * 16u + h) * 256u + d;
+    for (uint32_t s = 0; s < M5_ATTN_DEC_SPLIT; s++) {
+        if (sh_l[s] > 0.0f) acc += sh_w[s] * po_base[(uint64_t)s * 16u * 256u];
+    }
+    out[((uint64_t)t * 16u + h) * 256u + d] = acc * sh_inv_l;
 }
 #endif
 
@@ -2348,6 +2766,23 @@ extern "C" int ds4_gpu_m5_rmsnorm_tensor(
     return m5_gpu::ok_launch("Mistral 5 rmsnorm");
 }
 
+extern "C" int ds4_gpu_m5_rmsnorm_cat_tensor(
+        ds4_gpu_tensor *out_cat, const ds4_gpu_tensor *x0, const ds4_gpu_tensor *x1,
+        const void *model_map, uint64_t model_size, uint64_t w0_offset, uint64_t w1_offset,
+        uint32_t n_tokens, uint32_t dim, float eps) {
+    if (!n_tokens || !dim) return 0;
+    if (!m5_gpu::has_bytes(out_cat, (uint64_t)n_tokens * 2u * dim * sizeof(float)) ||
+        !m5_gpu::has_bytes(x0, (uint64_t)n_tokens * dim * sizeof(float)) ||
+        !m5_gpu::has_bytes(x1, (uint64_t)n_tokens * dim * sizeof(float))) return 0;
+    const float *w0 = (const float *)m5_gpu::weight_ptr(model_map, model_size, w0_offset, (uint64_t)dim * sizeof(float));
+    const float *w1 = (const float *)m5_gpu::weight_ptr(model_map, model_size, w1_offset, (uint64_t)dim * sizeof(float));
+    if (!w0 || !w1) return 0;
+    m5_gpu::rmsnorm_cat_kernel<<<dim3(n_tokens, 2u), 256, 0, cuda_decode_stream()>>>(
+        (float *)out_cat->ptr, (const float *)x0->ptr, (const float *)x1->ptr,
+        w0, w1, n_tokens, dim, eps);
+    return m5_gpu::ok_launch("Mistral 5 rmsnorm_cat");
+}
+
 extern "C" void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0) {
     m5_gpu::g_m5_d_pos0 = (d_pos0 && d_pos0->ptr) ? (const uint32_t *)d_pos0->ptr : NULL;
 }
@@ -2622,18 +3057,39 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
                 m5_gpu::dsa_scores_tiled8_kernel<0><<<g8, 256, 0, cuda_decode_stream()>>>(
                     (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, top_k, stride);
         } else if ((!dsa_old || ifp8) && idx_heads == 4u && idx_head_dim == 128u) {
-            uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
-            if (tb > 1024u) tb = 1024u;
-            const dim3 g2(tb ? tb : 1u, nt);
-            if (im == 2)
-                m5_gpu::dsa_scores_tiled_kernel<2><<<g2, 256, 0, cuda_decode_stream()>>>(
-                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
-            else if (im == 1)
-                m5_gpu::dsa_scores_tiled_kernel<1><<<g2, 256, 0, cuda_decode_stream()>>>(
-                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
-            else
-                m5_gpu::dsa_scores_tiled_kernel<0><<<g2, 256, 0, cuda_decode_stream()>>>(
-                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+            static int dsa_multi_off = -1;
+            if (dsa_multi_off < 0) dsa_multi_off = getenv("DS4_M5_NO_DSA_MULTI") != NULL;
+            if (!dsa_multi_off && nt >= 1u && nt <= 4u) {
+                uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
+                if (tb > 256u) tb = 256u;
+                if (tb == 0u) tb = 1u;
+                const cudaStream_t st = cuda_decode_stream();
+#define M5_LAUNCH_DSA_MULTI(IMV) do { \
+                    switch (nt) { \
+                    case 1u: m5_gpu::dsa_scores_dec_multi_kernel<IMV, 1><<<tb, 256, 0, st>>>((float *)scores->ptr, qi_p, wi_p, idx_k->ptr, p0, m5_gpu::g_m5_d_pos0, top_k, stride); break; \
+                    case 2u: m5_gpu::dsa_scores_dec_multi_kernel<IMV, 2><<<tb, 256, 0, st>>>((float *)scores->ptr, qi_p, wi_p, idx_k->ptr, p0, m5_gpu::g_m5_d_pos0, top_k, stride); break; \
+                    case 3u: m5_gpu::dsa_scores_dec_multi_kernel<IMV, 3><<<tb, 256, 0, st>>>((float *)scores->ptr, qi_p, wi_p, idx_k->ptr, p0, m5_gpu::g_m5_d_pos0, top_k, stride); break; \
+                    case 4u: m5_gpu::dsa_scores_dec_multi_kernel<IMV, 4><<<tb, 256, 0, st>>>((float *)scores->ptr, qi_p, wi_p, idx_k->ptr, p0, m5_gpu::g_m5_d_pos0, top_k, stride); break; \
+                    } \
+                } while (0)
+                if (im == 2) M5_LAUNCH_DSA_MULTI(2);
+                else if (im == 1) M5_LAUNCH_DSA_MULTI(1);
+                else M5_LAUNCH_DSA_MULTI(0);
+#undef M5_LAUNCH_DSA_MULTI
+            } else {
+                uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
+                if (tb > 1024u) tb = 1024u;
+                const dim3 g2(tb ? tb : 1u, nt);
+                if (im == 2)
+                    m5_gpu::dsa_scores_tiled_kernel<2><<<g2, 256, 0, cuda_decode_stream()>>>(
+                        (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+                else if (im == 1)
+                    m5_gpu::dsa_scores_tiled_kernel<1><<<g2, 256, 0, cuda_decode_stream()>>>(
+                        (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+                else
+                    m5_gpu::dsa_scores_tiled_kernel<0><<<g2, 256, 0, cuda_decode_stream()>>>(
+                        (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+            }
         } else {
             const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
             const dim3 grid(bx ? bx : 1u, nt);
@@ -2670,9 +3126,60 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     if (dec_off < 0) dec_off = getenv("DS4_M5_ATTN_DEC_OLD") != NULL;
     static float *dec_scr = NULL;
     static int32_t *dec_pos = NULL;
+    static float *dec_tc_part_o = NULL;
+    static float *dec_tc_part_ml = NULL;
+    static int dec_tc_off = -1;
+    if (dec_tc_off < 0) dec_tc_off = getenv("DS4_M5_NO_ATTN_DEC_TC") != NULL;
     const bool q8 = m5_gpu::m5_kv_q8();
     const bool fp8 = m5_gpu::m5_kv_fp8() || q8;
     if (fp8 && (head_dim != 256u || (n_heads % n_kv_heads) != 0)) return 0;
+#if !defined(__HIP_PLATFORM_AMD__)
+    /* Eagerly allocate the 2 MiB Split-K TC partial buffer before any decode graph capture */
+    if (!dec_tc_off && !dec_tc_part_o && head_dim == 256u && n_heads == 16u && n_kv_heads == 1u) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(cuda_decode_stream(), &cs) == cudaSuccess &&
+            cs == cudaStreamCaptureStatusNone) {
+            if (cudaMalloc((void **)&dec_tc_part_o, (size_t)4u * M5_ATTN_DEC_SPLIT * 16u * 256u * sizeof(float)) != cudaSuccess ||
+                cudaMalloc((void **)&dec_tc_part_ml, (size_t)4u * M5_ATTN_DEC_SPLIT * 16u * 2u * sizeof(float)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (dec_tc_part_o) { (void)cudaFree(dec_tc_part_o); dec_tc_part_o = NULL; }
+                if (dec_tc_part_ml) { (void)cudaFree(dec_tc_part_ml); dec_tc_part_ml = NULL; }
+                dec_tc_off = 1;
+            }
+        }
+    }
+    if (!dec_tc_off && !use_old && !dec_off && dec_tc_part_o && dec_tc_part_ml &&
+        n_tokens <= 4u && n_heads == 16u && n_kv_heads == 1u && head_dim == 256u &&
+        (sel != NULL || dsa_top_k == 0u)) {
+        const dim3 gs(M5_ATTN_DEC_SPLIT, n_tokens);
+        const dim3 gr(16u, n_tokens);
+        const cudaStream_t st = cuda_decode_stream();
+        if (q8) {
+            m5_gpu::attn_mqa_dec_splitk_tc_kernel<int8_t><<<gs, 128, 0, st>>>(
+                dec_tc_part_o, dec_tc_part_ml, (const float *)q->ptr,
+                (const int8_t *)kv_k->ptr, (const int8_t *)kv_v->ptr,
+                sel ? (const int32_t *)sel->ptr : NULL, n_tokens, pos0, m5_gpu::g_m5_d_pos0, dsa_top_k);
+        } else if (fp8) {
+            m5_gpu::attn_mqa_dec_splitk_tc_kernel<uint8_t><<<gs, 128, 0, st>>>(
+                dec_tc_part_o, dec_tc_part_ml, (const float *)q->ptr,
+                (const uint8_t *)kv_k->ptr, (const uint8_t *)kv_v->ptr,
+                sel ? (const int32_t *)sel->ptr : NULL, n_tokens, pos0, m5_gpu::g_m5_d_pos0, dsa_top_k);
+        } else if (m5_gpu::m5_kv_f16()) {
+            m5_gpu::attn_mqa_dec_splitk_tc_kernel<__half><<<gs, 128, 0, st>>>(
+                dec_tc_part_o, dec_tc_part_ml, (const float *)q->ptr,
+                (const __half *)kv_k->ptr, (const __half *)kv_v->ptr,
+                sel ? (const int32_t *)sel->ptr : NULL, n_tokens, pos0, m5_gpu::g_m5_d_pos0, dsa_top_k);
+        } else {
+            m5_gpu::attn_mqa_dec_splitk_tc_kernel<float><<<gs, 128, 0, st>>>(
+                dec_tc_part_o, dec_tc_part_ml, (const float *)q->ptr,
+                (const float *)kv_k->ptr, (const float *)kv_v->ptr,
+                sel ? (const int32_t *)sel->ptr : NULL, n_tokens, pos0, m5_gpu::g_m5_d_pos0, dsa_top_k);
+        }
+        m5_gpu::attn_mqa_dec_reduce_kernel<<<gr, 256, 0, st>>>(
+            (float *)out->ptr, dec_tc_part_o, dec_tc_part_ml, n_tokens);
+        return m5_gpu::ok_launch("Mistral 5 attn_mqa_dec_tc");
+    }
+#endif
     /* v2 scratch holds 2 * M5_ATTN_DEC_MAX floats per (token, head): T <= 2 only. */
     static int dec_v2_env = -1;
     if (dec_v2_env < 0) dec_v2_env = getenv("DS4_M5_ATTN_DEC_V2") != NULL;

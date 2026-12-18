@@ -3968,6 +3968,10 @@ int ds4_gpu_m5_rmsnorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t norm_offset,
         uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+int ds4_gpu_m5_rmsnorm_cat_tensor(
+        ds4_gpu_tensor *out_cat, const ds4_gpu_tensor *x0, const ds4_gpu_tensor *x1,
+        const void *model_map, uint64_t model_size, uint64_t w0_offset, uint64_t w1_offset,
+        uint32_t n_tokens, uint32_t dim, float eps);
 int ds4_gpu_m5_layernorm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
