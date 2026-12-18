@@ -64956,6 +64956,10 @@ struct ds4_session {
     uint64_t m5_mtp_pos_try[4];     /* draft position k reached verification */
     uint64_t m5_mtp_pos_acc[4];     /* draft position k accepted */
     uint64_t m5_mtp_tokens;         /* tokens committed by MTP cycles */
+    double   m5_mtp_draft_ms;
+    double   m5_mtp_verify_ms;
+    double   m5_mtp_rb_ms;
+    double   m5_mtp_kv_ms;
 #ifdef DS4_HAS_MISTRAL5_GPU
     ds4_m5_gpu_graph m5_graph;
     bool m5_graph_ready;
@@ -74389,9 +74393,13 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
     const uint64_t in_dim = w->dim[0];
     const uint64_t out_dim = w->ndim >= 2 ? w->dim[1] : 1u;
     int rc = 0;
-    if (g_m5_exact_host && T > 2u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_F16)) {
-        /* F32/F16 matmuls switch to cuBLAS above T=2; run each verify row through the
-         * per-token kernel of the T=1 decode instead. */
+    const bool need_exact_rows = g_m5_exact_host && (
+        (T > 2u && (w->type == DS4_TENSOR_F32 || w->type == DS4_TENSOR_F16)) ||
+        (T > 1u && (w->type == DS4_TENSOR_Q4_K || w->type == DS4_TENSOR_Q4_0)) ||
+        (T > 1u && w->type == DS4_TENSOR_Q8_0 && ((in_dim % 256u) != 0u || T > 4u)));
+    if (need_exact_rows) {
+        /* Keep T=1 reduction order when batched path would switch kernels (cuBLAS for
+         * F32/F16 T>2, MMQ stream-k for Q4_K/Q4_0, non-256/T>4 Q8_0). */
         bool ok = true;
         for (uint32_t t = 0; t < T && ok; t++) {
             ds4_gpu_tensor *xv = ds4_gpu_tensor_view(x, (uint64_t)t * in_dim * sizeof(float), in_dim * sizeof(float));
@@ -82510,6 +82518,13 @@ void ds4_session_free(ds4_session *s) {
                     100.0 * (double)s->m5_mtp_pos_acc[k] / (double)s->m5_mtp_pos_try[k]);
         }
         fprintf(stderr, "\n");
+        if (s->m5_mtp_draft_ms > 0.0 || s->m5_mtp_verify_ms > 0.0) {
+            const double cyc = (double)s->m5_mtp_cycles;
+            fprintf(stderr, "ds4: Mistral 5 MTP timing: draft=%.2fms verify=%.2fms rb=%.2fms kv=%.2fms (total=%.2fms/cycle)\n",
+                    s->m5_mtp_draft_ms / cyc, s->m5_mtp_verify_ms / cyc,
+                    s->m5_mtp_rb_ms / cyc, s->m5_mtp_kv_ms / cyc,
+                    (s->m5_mtp_draft_ms + s->m5_mtp_verify_ms + s->m5_mtp_rb_ms + s->m5_mtp_kv_ms) / cyc);
+        }
     }
     ds4_dist_session_free(s->distributed);
     if (ds4_session_is_cpu(s)) {
@@ -94348,6 +94363,7 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
     const uint32_t mtp_pos0 = g->mtp_pos;
     int32_t drafts[4] = { -1, -1, -1, -1 };
     bool ok = true;
+    const double t_d0 = m5_now_ms();
     for (uint32_t k = 0; k < D && ok; k++) {
         int32_t d = -1;
         if (k == 0) ok = m5_graph_mtp_predict_src(g, m, w, g->mtp_h_rows - 1u, NULL, first_token,
@@ -94357,6 +94373,7 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
         if (ok && (d < 0 || (uint32_t)d >= DS4_N_VOCAB)) ok = false;
         drafts[k] = d;
     }
+    const double t_d1 = m5_now_ms();
     if (!ok) {
         g->mtp_pos = mtp_pos0;
         return 0;
@@ -94369,6 +94386,7 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
     int32_t am[4] = { -1, -1, -1, -1 };
     s->m5_argmax_valid = false;
     ok = m5_graph_forward_tokens_ex(g, m, w, toks, T, true, NULL, am);
+    const double t_v1 = m5_now_ms();
     if (!ok) {
         s->checkpoint_valid = false;
         if (errlen) snprintf(err, errlen, "Mistral 5 MTP verify forward failed at pos %u", pos);
@@ -94379,6 +94397,8 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
     s->m5_mtp_cycles++;
     s->m5_mtp_accepted += n;
     s->m5_mtp_tokens += n + 1u;
+    s->m5_mtp_draft_ms += (t_d1 - t_d0);
+    s->m5_mtp_verify_ms += (t_v1 - t_d1);
     for (uint32_t k = 0; k < D && k < 4u; k++) {
         if (k > n) break;
         s->m5_mtp_pos_try[k]++;
@@ -94388,6 +94408,7 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
         fprintf(stderr, "ds4: m5 mtp pos=%u D=%u drafts=%d,%d,%d argmax=%d,%d,%d,%d accepted=%u\n",
                 pos, D, drafts[0], drafts[1], drafts[2], am[0], am[1], am[2], am[3], n);
 
+    const double t_rb0 = m5_now_ms();
     if (n < D) {
         g->pos = pos + n + 1u;
         if (!m5_graph_snap_restore_slot(g, n)) {
@@ -94396,6 +94417,8 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
             return -1;
         }
     }
+    const double t_rb1 = m5_now_ms();
+    s->m5_mtp_rb_ms += (t_rb1 - t_rb0);
     g->mtp_h_rows = n + 1u; /* rows 0..n = trunk readouts of tokens pos..pos+n */
 
     /* MTP KV: entry mtp_pos0 = (h_{pos-1}, first) is real; rewrite (h_{pos+i}, d_i). */
@@ -94409,6 +94432,7 @@ static int ds4_session_m5_spec_cycle_gpu_greedy(ds4_session *s, int first_token,
             return -1;
         }
     }
+    s->m5_mtp_kv_ms += (m5_now_ms() - t_rb1);
 
     token_vec_push(&s->checkpoint, first_token);
     accepted[0] = first_token;
