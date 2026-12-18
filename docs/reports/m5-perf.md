@@ -35,7 +35,7 @@ Prompt de code court (36 tokens), 256 tokens générés, ctx 8192, temp 0, 1 cha
 | 5 | + MTP (`--mtp`), vérification T=2 aussi en graphes | 82.7–88.9 (final : 84.8) | 17.5 par cycle | ×5.3 | **98.2 %** → option seulement |
 | — | MMVQ Q4_K dense (`DS4_Q4K_DENSE_VEC=1`), essayé à l'étape 1 | 60.34 / 60.41 / 59.81 | — | — | 96.3 % → refusé |
 
-- **Via `ds4-server`** (commande §9, 3 requêtes de 256 tokens) : **65.6 tok/s en décodage**, 4.04 s par requête de bout en bout.
+- **Via `ds4-server`** (commande §9, 3 requêtes de 256 tokens) : **63.2 tok/s en décodage** avec le binaire final (65.6 avec le binaire de 05:09), 4.2 s par requête de bout en bout.
 - **Le levier 4 sert le contexte long :** sur le prompt court, l'attention ne voit que quelques dizaines de clés. À contexte rempli, il fait passer le décodage à 4K de **23.0 → 18.5 ms/token**, et à 8K de **20.8 → 18.5 ms**, en moyenne sur 3 runs.
 
 ### Prefill
@@ -238,7 +238,7 @@ Détail de l'attention scindée :
 
 ## 9. Commande `ds4-server` recommandée
 
-**Qualité inchangée, ~63–66 tok/s, ctx 8192 :**
+**Qualité inchangée, ~63–65 tok/s, ctx 8192 :**
 
 ```sh
 cd /home/leandro/src/ds4-m5
@@ -250,7 +250,7 @@ DS4_M5_SEG_GRAPH=1 \
   --ssd-streaming --ssd-streaming-cache-experts 7800 --host 127.0.0.1 --port 8080
 ```
 
-Vérifiée à 05:09 : prête en ~40 s, 65.6 tok/s en décodage sur `/v1/chat/completions`.
+Vérifiée à 05:09 (65.6 tok/s) et à 06:01 avec le binaire final (63.2 tok/s en décodage sur `/v1/chat/completions`, prête en ~40–50 s).
 
 Variantes :
 
