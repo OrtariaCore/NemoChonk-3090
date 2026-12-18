@@ -34,9 +34,11 @@ static float gauss() {
     return sqrtf(-2.0f * logf(u1)) * cosf(6.2831853f * u2);
 }
 
-/* NE experts of [rows][cols] weights -> Q3_K bytes + CPU dequantization. */
-static void make_experts(int NE, int rows, int cols, std::vector<uint8_t> &q, std::vector<float> &deq) {
-    const size_t row_bytes = (size_t)cols / 256 * 110;
+/* NE experts of [rows][cols] weights -> Q3_K (11) or MXFP4 (39, control)
+ * bytes + CPU dequantization. */
+static void make_experts(int NE, int rows, int cols, std::vector<uint8_t> &q, std::vector<float> &deq,
+                         uint32_t type = 11u) {
+    const size_t row_bytes = type == 11u ? (size_t)cols / 256 * 110 : (size_t)cols / 32 * 17;
     q.assign((size_t)NE * rows * row_bytes, 0);
     deq.assign((size_t)NE * rows * cols, 0.0f);
     std::vector<float> w((size_t)cols);
@@ -47,33 +49,38 @@ static void make_experts(int NE, int rows, int cols, std::vector<uint8_t> &q, st
             if (r % 37 == 5 && c < 256) v = 0.0f;       /* all-zero block */
             w[c] = v;
         }
-        const size_t got = ds4q_quantize_chunk(DS4Q_TYPE_Q3_K, w.data(), q.data() + (size_t)r * row_bytes, 0, 1, cols, NULL);
+        const size_t got = ds4q_quantize_chunk(type == 11u ? DS4Q_TYPE_Q3_K : DS4Q_TYPE_MXFP4,
+                                               w.data(), q.data() + (size_t)r * row_bytes, 0, 1, cols, NULL);
         CHECK(got == row_bytes);
-        ds4q_dequantize_q3_k_row(q.data() + (size_t)r * row_bytes, deq.data() + (size_t)r * cols, cols);
+        if (type == 11u) ds4q_dequantize_q3_k_row(q.data() + (size_t)r * row_bytes, deq.data() + (size_t)r * cols, cols);
+        else ds4q_dequantize_mxfp4_row(q.data() + (size_t)r * row_bytes, deq.data() + (size_t)r * cols, cols);
     }
 }
 
 static ds4_gpu_tensor *upload(const void *p, size_t bytes) {
     ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
-    CHECK(t && ds4_gpu_tensor_write(t, 0, p, bytes) == 0);
+    CHECK(t && ds4_gpu_tensor_write(t, 0, p, bytes) != 0);
     return t;
 }
 static std::vector<float> download(ds4_gpu_tensor *t, size_t n) {
     std::vector<float> v(n);
     CHECK(ds4_gpu_synchronize() != 0);
-    CHECK(ds4_gpu_tensor_read(t, 0, v.data(), n * sizeof(float)) == 0);
+    CHECK(ds4_gpu_tensor_read(t, 0, v.data(), n * sizeof(float)) != 0);
     return v;
 }
 
-static double rel_err(const std::vector<double> &want, const std::vector<float> &got, double *max_abs) {
-    double ss = 0, worst = 0;
+/* Returns rms(err)/rms(ref); *max_rel = max|err|/rms(ref). */
+static double rel_err(const std::vector<double> &want, const std::vector<float> &got, double *max_rel) {
+    double ss = 0, se = 0, worst = 0;
     for (size_t i = 0; i < want.size(); i++) {
+        const double e = want[i] - (double)got[i];
         ss += want[i] * want[i];
-        worst = fmax(worst, fabs(want[i] - (double)got[i]));
+        se += e * e;
+        worst = fmax(worst, fabs(e));
     }
     const double rms = sqrt(ss / (double)want.size());
-    *max_abs = worst;
-    return rms > 0 ? worst / rms : worst;
+    *max_rel = rms > 0 ? worst / rms : worst;
+    return rms > 0 ? sqrt(se / ss) : sqrt(se);
 }
 
 static int exact_dequant_check(void) {
@@ -112,11 +119,12 @@ static int exact_dequant_check(void) {
     return mismatches == 0;
 }
 
-static int mmq_check(int T) {
+static void mmq_check(int T, uint32_t type, double *up_rel, double *dn_rel) {
     const int NE = 16, LD = 768, FE = 1024, K = 4;
+    rng = 99991u + (uint32_t)T;   /* same weights/activations for Q3_K and the MXFP4 control */
     std::vector<uint8_t> qu, qd; std::vector<float> du, dd;
-    make_experts(NE, FE, LD, qu, du);   /* up:   [FE rows][LD cols] */
-    make_experts(NE, LD, FE, qd, dd);   /* down: [LD rows][FE cols] */
+    make_experts(NE, FE, LD, qu, du, type);   /* up:   [FE rows][LD cols] */
+    make_experts(NE, LD, FE, qd, dd, type);   /* down: [LD rows][FE cols] */
     std::vector<float> x((size_t)T * LD);
     for (float &v : x) v = gauss();
     std::vector<int32_t> ids((size_t)T * K);
@@ -165,20 +173,27 @@ static int mmq_check(int T) {
     ds4_gpu_tensor *Hg = upload(h_f32.data(), h_f32.size() * 4);   /* down input = CPU h (isolates down) */
     ds4_gpu_tensor *H = ds4_gpu_tensor_alloc(h_f32.size() * 4);
     ds4_gpu_tensor *O = ds4_gpu_tensor_alloc((size_t)T * LD * 4);
-    CHECK(ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(H, X, I, WU, 11u, T, NE, K, LD, FE, clamp) != 0);
+    CHECK(ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(H, X, I, WU, type, T, NE, K, LD, FE, clamp) != 0);
     std::vector<float> h_got = download(H, h_f32.size());
-    CHECK(ds4_gpu_m5_moe_experts_down_accum_buf_tensor(O, Hg, I, TW, WD, 11u, T, NE, K, FE, LD) != 0);
+    CHECK(ds4_gpu_m5_moe_experts_down_accum_buf_tensor(O, Hg, I, TW, WD, type, T, NE, K, FE, LD) != 0);
     std::vector<float> o_got = download(O, (size_t)T * LD);
-    double up_abs, dn_abs;
-    const double up_rel = rel_err(h_ref, h_got, &up_abs);
-    const double dn_rel = rel_err(out_ref, o_got, &dn_abs);
-    printf("q3_K routed MoE T=%2d (%s): up+sqrelu max|err|/rms = %.4f, down+sum max|err|/rms = %.4f\n",
-           T, T <= 8 ? "MMVQ" : "MMQ", up_rel, dn_rel);
+    double up_max, dn_max;
+    *up_rel = rel_err(h_ref, h_got, &up_max);
+    *dn_rel = rel_err(out_ref, o_got, &dn_max);
+    printf("%-5s routed MoE T=%2d (%s): up+sqrelu rel_rms=%.5f (max/rms %.4f)  down+sum rel_rms=%.5f (max/rms %.4f)\n",
+           type == 11u ? "q3_K" : "mxfp4", T, T <= 8 ? "MMVQ" : "MMQ ", *up_rel, up_max, *dn_rel, dn_max);
     ds4_gpu_tensor_free(WU); ds4_gpu_tensor_free(WD); ds4_gpu_tensor_free(X); ds4_gpu_tensor_free(I);
     ds4_gpu_tensor_free(TW); ds4_gpu_tensor_free(Hg); ds4_gpu_tensor_free(H); ds4_gpu_tensor_free(O);
-    /* Q8_1 activations: per-32 int8 rounding, a few 1e-2 worst case. A wrong
-     * block layout or scale unpack lands at O(1). */
-    return up_rel < 0.05 && dn_rel < 0.05;
+}
+
+/* Q8_1 activation rounding gives a few 1e-3 rel_rms; the production MXFP4
+ * path on the same weights is the control. A wrong block layout or scale
+ * unpack lands at O(1). */
+static int mmq_compare(int T) {
+    double qu, qd, mu, md;
+    mmq_check(T, 11u, &qu, &qd);
+    mmq_check(T, 39u, &mu, &md);
+    return qu < 0.02 && qd < 0.02 && qu < 2.0 * mu + 0.002 && qd < 2.0 * md + 0.002;
 }
 
 int main(void) {
@@ -189,10 +204,10 @@ int main(void) {
     if (mmq && mmq[0] == '0') {
         ok &= exact_dequant_check();
     } else {
-        ok &= mmq_check(1);
-        ok &= mmq_check(3);
-        ok &= mmq_check(16);
-        ok &= mmq_check(64);
+        ok &= mmq_compare(1);
+        ok &= mmq_compare(3);
+        ok &= mmq_compare(16);
+        ok &= mmq_compare(64);
     }
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;

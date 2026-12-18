@@ -992,7 +992,6 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
         }
     }
     free(forced);
-    free(forced);
     fputs("\n  ]\n}\n", fp);
     if (fclose(fp) != 0) {
         fprintf(stderr, "ds4: failed to close --dump-logprobs file: %s\n", cfg->gen.dump_logprobs_path);

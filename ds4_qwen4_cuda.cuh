@@ -433,6 +433,10 @@ __device__ __forceinline__ float scalar(const char *row, unsigned i, unsigned ty
     case 8: return value<8>(row, i);
     case 30: return value<30>(row, i);
     case 39: return value<39>(row, i);
+    /* K-quant embedding rows (e.g. Mistral 5 token_embd in Q4_K / Q3_K). */
+    case 10: return value<10>(row, i);
+    case 11: return value<11>(row, i);
+    case 12: return value<12>(row, i);
     default: return 0;
     }
 }
