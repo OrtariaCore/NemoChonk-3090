@@ -64869,6 +64869,23 @@ typedef struct {
     uint64_t        ssd_misses;
     double          ssd_wait_ms;
     double          ssd_io_ms;
+    /* Optional RAM expert tier (DS4_M5_RAM_TIER=1): every routed expert lives
+     * exactly once, either in the VRAM pool or in pinned host RAM.  A miss swaps
+     * the RAM expert with the LRU VRAM victim (no disk I/O after startup). */
+    bool            ram_tier;
+    uint32_t        ram_n_slots;
+    uint32_t        ram_chunk_slots;
+    uint32_t        ram_n_chunks;
+    uint8_t       **ram_up_chunk;
+    uint8_t       **ram_dn_chunk;
+    int32_t        *ram_layer_slot; /* [layers * NE] -> RAM slot or -1 */
+    ds4_gpu_tensor *swap_scr_up;
+    ds4_gpu_tensor *swap_scr_dn;
+    uint32_t        swap_scr_n;
+    int32_t        *swap_vslot;
+    void          **swap_ram_up;
+    void          **swap_ram_dn;
+    uint64_t        ram_swaps;
     /* Optional 2-rank Tensor Parallel (expert sharding + latent all-reduce) */
     uint32_t        tp_world;
     uint32_t        tp_rank;
@@ -74375,10 +74392,10 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     if (!g) return;
     ds4_gpu_decode_graphs_invalidate();
     if (g->ssd_streaming && getenv("DS4_M5_PROFILE")) {
-        fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f\n",
+        fprintf(stderr, "ds4: m5 ssd profile: hits=%llu misses=%llu (hit_rate=%.1f%%) wait_ms=%.1f io_ms=%.1f ram_swaps=%llu\n",
                 (unsigned long long)g->ssd_hits, (unsigned long long)g->ssd_misses,
                 (g->ssd_hits + g->ssd_misses) ? (100.0 * (double)g->ssd_hits / (double)(g->ssd_hits + g->ssd_misses)) : 0.0,
-                g->ssd_wait_ms, g->ssd_io_ms);
+                g->ssd_wait_ms, g->ssd_io_ms, (unsigned long long)g->ram_swaps);
     }
     for (uint32_t il = 0; il < DS4_MAX_LAYER; il++) {
         ds4_gpu_tensor_free(g->kv_k[il]);
@@ -74450,7 +74467,17 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_lru_next);
     free(g->ssd_layer_slot);
     free(g->ssd_top_idx_host);
-    free(g->ssd_slots_host);
+    if (g->ram_tier) ds4_gpu_host_free(g->ssd_slots_host); else free(g->ssd_slots_host);
+    if (g->ram_up_chunk) for (uint32_t c = 0; c < g->ram_n_chunks; c++) ds4_gpu_host_free(g->ram_up_chunk[c]);
+    if (g->ram_dn_chunk) for (uint32_t c = 0; c < g->ram_n_chunks; c++) ds4_gpu_host_free(g->ram_dn_chunk[c]);
+    free(g->ram_up_chunk);
+    free(g->ram_dn_chunk);
+    free(g->ram_layer_slot);
+    ds4_gpu_tensor_free(g->swap_scr_up);
+    ds4_gpu_tensor_free(g->swap_scr_dn);
+    free(g->swap_vslot);
+    free(g->swap_ram_up);
+    free(g->swap_ram_dn);
 #ifndef __APPLE__
     m5_ssd_stage_free(g->ssd_stage_buf, g->ssd_stage_pinned);
 #else
@@ -74504,6 +74531,7 @@ static inline void m5_ssd_lru_insert_head(ds4_m5_gpu_graph *g, int32_t s) {
 typedef struct {
     int32_t  victim;
     uint32_t expert;
+    int32_t  old_key;
 } m5_ssd_miss_job;
 
 typedef struct {
@@ -74650,6 +74678,26 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     const int32_t *top_idx = g->ssd_top_idx_host;
     int32_t *slots = g->ssd_slots_host;
 
+    /* DS4_M5_TRACE=file: append routing records (u16 il, u16 T, u16 idx[T*K]). */
+    {
+        static FILE *trace_fp = NULL;
+        static int trace_init = 0;
+        if (!trace_init) {
+            trace_init = 1;
+            const char *tp = getenv("DS4_M5_TRACE");
+            if (tp && *tp) trace_fp = fopen(tp, "ab");
+        }
+        if (trace_fp) {
+            uint16_t hdr[2] = { (uint16_t)il, (uint16_t)T };
+            fwrite(hdr, sizeof(hdr), 1, trace_fp);
+            for (uint32_t i = 0; i < total; i++) {
+                const uint16_t e16 = (uint16_t)top_idx[i];
+                fwrite(&e16, sizeof(e16), 1, trace_fp);
+            }
+            fflush(trace_fp);
+        }
+    }
+
     /* Pin any already-cached experts needed by this chunk first so LRU eviction
      * cannot evict a peer expert in the same chunk. */
     const uint64_t pin_mark = ++g->ssd_clock;
@@ -74698,6 +74746,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             m5_ssd_lru_touch(g, victim);
         }
 
+        misses[n_miss].old_key = g->ssd_slot_key[victim];
         if (g->ssd_slot_key[victim] >= 0) {
             const uint32_t old_il = (uint32_t)g->ssd_slot_key[victim] >> 16;
             const uint32_t old_e = (uint32_t)g->ssd_slot_key[victim] & 0xffffu;
@@ -74714,7 +74763,45 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         n_miss++;
     }
 
-    if (ok && n_miss > 0) {
+    if (ok && n_miss > 0 && g->ram_tier) {
+        /* RAM tier: misses[] victims were relinked above; ram_layer_slot of the
+         * incoming expert gives its RAM slot, which receives the victim. */
+        uint32_t n_swap = 0;
+        for (uint32_t m_i = 0; m_i < n_miss; m_i++) {
+            const uint32_t e = misses[m_i].expert;
+            const int32_t v = misses[m_i].victim;
+            int32_t *rp = &g->ram_layer_slot[(size_t)il * NE + e];
+            const int32_t r = *rp;
+            if (r < 0) { ok = false; break; }
+            *rp = -1;
+            const int32_t old_key = misses[m_i].old_key;
+            if (old_key >= 0) {
+                const uint32_t old_il = (uint32_t)old_key >> 16;
+                const uint32_t old_e = (uint32_t)old_key & 0xffffu;
+                g->ram_layer_slot[(size_t)old_il * NE + old_e] = r;
+            }
+            g->swap_vslot[n_swap] = v;
+            g->swap_ram_up[n_swap] = g->ram_up_chunk[(uint32_t)r / g->ram_chunk_slots] +
+                                     (uint64_t)((uint32_t)r % g->ram_chunk_slots) * g->ssd_up_exp_bytes;
+            g->swap_ram_dn[n_swap] = g->ram_dn_chunk[(uint32_t)r / g->ram_chunk_slots] +
+                                     (uint64_t)((uint32_t)r % g->ram_chunk_slots) * g->ssd_dn_exp_bytes;
+            n_swap++;
+            if (old_key < 0) {
+                /* free VRAM slot: plain fill, RAM slot r becomes unused */
+                ok = ds4_gpu_m5_expert_fill(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes,
+                        g->ssd_dn_exp_bytes, 1, &g->swap_vslot[n_swap - 1],
+                        &g->swap_ram_up[n_swap - 1], &g->swap_ram_dn[n_swap - 1]) != 0;
+                n_swap--;
+                if (!ok) break;
+            }
+        }
+        if (ok && n_swap) {
+            ok = ds4_gpu_m5_expert_swap(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
+                    g->swap_scr_up, g->swap_scr_dn, g->swap_scr_n, n_swap, g->swap_vslot,
+                    g->swap_ram_up, g->swap_ram_dn) != 0;
+            g->ram_swaps += n_swap;
+        }
+    } else if (ok && n_miss > 0) {
         const uint64_t up_base = l->ffn_up_exps->abs_offset;
         const uint64_t dn_base = l->ffn_down_exps->abs_offset;
         const uint64_t up_bytes = g->ssd_up_exp_bytes;
@@ -74838,12 +74925,166 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             void *dst = ds4_gpu_tensor_contents(g->ssd_slots_gpu);
             if (!dst) ok = false;
             else memcpy(dst, slots, (size_t)total * sizeof(int32_t));
+        } else if (g->ram_tier) {
+            ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
         } else {
             ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
         }
     }
     g->ssd_io_ms += (m5_now_ms() - t0);
     return ok;
+}
+
+/* ---------------- RAM expert tier ---------------- */
+typedef struct {
+    int      fd;
+    uint64_t up_off, dn_off;   /* file offsets of this expert's up / down */
+    int32_t  vslot;            /* >= 0: VRAM slot */
+    int32_t  rslot;            /* >= 0: RAM slot */
+} m5_ram_job;
+
+typedef struct {
+    ds4_m5_gpu_graph *g;
+    const m5_ram_job *jobs;
+    uint32_t n_jobs;
+    uint32_t worker, n_workers;
+    int failed;
+} m5_ram_init_ctx;
+
+static void *m5_ram_init_worker(void *arg) {
+    m5_ram_init_ctx *c = (m5_ram_init_ctx *)arg;
+    ds4_m5_gpu_graph *g = c->g;
+    const uint64_t ub = g->ssd_up_exp_bytes, db = g->ssd_dn_exp_bytes;
+    uint8_t *stage = ds4_gpu_host_alloc(ub + db);
+    if (!stage) { c->failed = 1; return NULL; }
+    for (uint32_t i = c->worker; i < c->n_jobs && !c->failed; i += c->n_workers) {
+        const m5_ram_job *j = &c->jobs[i];
+        uint8_t *du, *dd;
+        if (j->vslot >= 0) { du = stage; dd = stage + ub; }
+        else {
+            du = g->ram_up_chunk[(uint32_t)j->rslot / g->ram_chunk_slots] + (uint64_t)((uint32_t)j->rslot % g->ram_chunk_slots) * ub;
+            dd = g->ram_dn_chunk[(uint32_t)j->rslot / g->ram_chunk_slots] + (uint64_t)((uint32_t)j->rslot % g->ram_chunk_slots) * db;
+        }
+        if (!m5_ssd_pread_exact(j->fd, du, ub, j->up_off) || !m5_ssd_pread_exact(j->fd, dd, db, j->dn_off)) {
+            c->failed = 1; break;
+        }
+#ifdef POSIX_FADV_DONTNEED
+        (void)posix_fadvise(j->fd, (off_t)j->up_off, (off_t)ub, POSIX_FADV_DONTNEED);
+        (void)posix_fadvise(j->fd, (off_t)j->dn_off, (off_t)db, POSIX_FADV_DONTNEED);
+#endif
+        if (j->vslot >= 0) {
+            if (!ds4_gpu_m5_expert_upload(g->ssd_up_pool, (uint64_t)j->vslot * ub, du, ub) ||
+                !ds4_gpu_m5_expert_upload(g->ssd_dn_pool, (uint64_t)j->vslot * db, dd, db)) {
+                c->failed = 1; break;
+            }
+        }
+    }
+    ds4_gpu_host_free(stage);
+    return NULL;
+}
+
+static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t T) {
+    const uint32_t NE = DS4_N_EXPERT, K = DS4_N_EXPERT_USED;
+    const uint32_t n_layers = g_ds4_m5.n_blocks + (DS4_N_NEXTN_PREDICT > 0 ? 1u : 0u);
+    const double t0 = m5_now_ms();
+    /* keys in default order: expert-major interleave across layers */
+    uint32_t n_keys = 0;
+    int32_t *keys = xmalloc((size_t)n_layers * NE * sizeof(int32_t));
+    uint8_t *seen = xcalloc((size_t)n_layers * NE, 1);
+    const char *hot = getenv("DS4_M5_HOTLIST");
+    if (hot && *hot) {
+        FILE *f = fopen(hot, "r");
+        if (f) {
+            unsigned a, b;
+            while (fscanf(f, "%u %u%*[^\n]", &a, &b) == 2) {
+                if (a >= n_layers || b >= NE) continue;
+                const bool valid = (a < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(a) : (w->m5_mtp_up_exps != NULL);
+                if (!valid || seen[(size_t)a * NE + b]) continue;
+                seen[(size_t)a * NE + b] = 1;
+                keys[n_keys++] = (int32_t)((a << 16) | b);
+            }
+            fclose(f);
+            fprintf(stderr, "ds4: Mistral 5 RAM tier: hotlist %s gave %u keys\n", hot, n_keys);
+        }
+    }
+    for (uint32_t e = 0; e < NE; e++) {
+        for (uint32_t il = 0; il < n_layers; il++) {
+            const bool valid = (il < g_ds4_m5.n_blocks) ? ds4_m5_is_moe(il) : (w->m5_mtp_up_exps != NULL);
+            if (!valid || seen[(size_t)il * NE + e]) continue;
+            keys[n_keys++] = (int32_t)((il << 16) | e);
+        }
+    }
+    free(seen);
+    if (g->ssd_n_slots > n_keys) g->ssd_n_slots = n_keys;
+    g->ram_n_slots = n_keys - g->ssd_n_slots;
+    g->ram_chunk_slots = 128;
+    g->ram_n_chunks = (g->ram_n_slots + g->ram_chunk_slots - 1) / g->ram_chunk_slots;
+    g->ram_up_chunk = xcalloc(g->ram_n_chunks ? g->ram_n_chunks : 1, sizeof(uint8_t *));
+    g->ram_dn_chunk = xcalloc(g->ram_n_chunks ? g->ram_n_chunks : 1, sizeof(uint8_t *));
+    for (uint32_t c = 0; c < g->ram_n_chunks; c++) {
+        const uint32_t ns = (c + 1 == g->ram_n_chunks) ? g->ram_n_slots - c * g->ram_chunk_slots : g->ram_chunk_slots;
+        g->ram_up_chunk[c] = ds4_gpu_host_alloc((uint64_t)ns * g->ssd_up_exp_bytes);
+        g->ram_dn_chunk[c] = ds4_gpu_host_alloc((uint64_t)ns * g->ssd_dn_exp_bytes);
+        if (!g->ram_up_chunk[c] || !g->ram_dn_chunk[c]) {
+            fprintf(stderr, "ds4: Mistral 5 RAM tier: pinned alloc failed at chunk %u/%u (%.2f GiB requested)\n",
+                    c, g->ram_n_chunks,
+                    (double)g->ram_n_slots * (double)(g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes) / 1073741824.0);
+            free(keys);
+            return false;
+        }
+    }
+    g->ram_layer_slot = xmalloc((size_t)n_layers * NE * sizeof(int32_t));
+    for (size_t i = 0; i < (size_t)n_layers * NE; i++) g->ram_layer_slot[i] = -1;
+    m5_ram_job *jobs = xmalloc((size_t)n_keys * sizeof(m5_ram_job));
+    for (uint32_t i = 0; i < n_keys; i++) {
+        const uint32_t il = (uint32_t)keys[i] >> 16, e = (uint32_t)keys[i] & 0xffffu;
+        const ds4_tensor *ut = il < g_ds4_m5.n_blocks ? w->layer[il].ffn_up_exps : w->m5_mtp_up_exps;
+        const ds4_tensor *dt = il < g_ds4_m5.n_blocks ? w->layer[il].ffn_down_exps : w->m5_mtp_down_exps;
+        jobs[i].fd = m->fd;
+        jobs[i].up_off = ut->abs_offset + (uint64_t)e * g->ssd_up_exp_bytes;
+        jobs[i].dn_off = dt->abs_offset + (uint64_t)e * g->ssd_dn_exp_bytes;
+        if (i < g->ssd_n_slots) {
+            jobs[i].vslot = (int32_t)i; jobs[i].rslot = -1;
+            g->ssd_slot_key[i] = keys[i];
+            g->ssd_layer_slot[(size_t)il * NE + e] = (int32_t)i;
+        } else {
+            jobs[i].vslot = -1; jobs[i].rslot = (int32_t)(i - g->ssd_n_slots);
+            g->ram_layer_slot[(size_t)il * NE + e] = jobs[i].rslot;
+        }
+    }
+    /* LRU: hottest at head (insert coldest first) */
+    for (int32_t i = (int32_t)g->ssd_n_slots - 1; i >= 0; i--) m5_ssd_lru_insert_head(g, i);
+    g->ssd_free_next = g->ssd_n_slots;
+    const uint32_t nw = 8;
+    pthread_t th[8];
+    m5_ram_init_ctx ctx[8];
+    for (uint32_t i = 0; i < nw; i++) {
+        ctx[i] = (m5_ram_init_ctx){ .g = g, .jobs = jobs, .n_jobs = n_keys, .worker = i, .n_workers = nw, .failed = 0 };
+        if (i) pthread_create(&th[i], NULL, m5_ram_init_worker, &ctx[i]);
+    }
+    m5_ram_init_worker(&ctx[0]);
+    bool ok = true;
+    for (uint32_t i = 1; i < nw; i++) pthread_join(th[i], NULL);
+    for (uint32_t i = 0; i < nw; i++) if (ctx[i].failed) ok = false;
+    free(jobs);
+    free(keys);
+#ifdef POSIX_FADV_DONTNEED
+    (void)posix_fadvise(m->fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    if (!ok) return false;
+    g->swap_scr_n = 32;
+    g->swap_scr_up = ds4_gpu_tensor_alloc((uint64_t)g->swap_scr_n * g->ssd_up_exp_bytes);
+    g->swap_scr_dn = ds4_gpu_tensor_alloc((uint64_t)g->swap_scr_n * g->ssd_dn_exp_bytes);
+    g->swap_vslot = xmalloc((size_t)T * K * sizeof(int32_t));
+    g->swap_ram_up = xmalloc((size_t)T * K * sizeof(void *));
+    g->swap_ram_dn = xmalloc((size_t)T * K * sizeof(void *));
+    if (!g->swap_scr_up || !g->swap_scr_dn) return false;
+    g->ram_tier = true;
+    const double ram_gib = (double)g->ram_n_slots * (double)(g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes) / 1073741824.0;
+    const double vram_gib = (double)g->ssd_n_slots * (double)(g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes) / 1073741824.0;
+    fprintf(stderr, "ds4: Mistral 5 RAM tier: %u experts in VRAM (%.2f GiB) + %u in pinned RAM (%.2f GiB), disjoint, loaded in %.1fs\n",
+            g->ssd_n_slots, vram_gib, g->ram_n_slots, ram_gib, (m5_now_ms() - t0) / 1000.0);
+    return true;
 }
 
 static void m5_graph_reset(ds4_m5_gpu_graph *g) {
@@ -75030,6 +75271,15 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         }
         for (size_t i = 0; i < n_ssd_layers * NE; i++) g->ssd_layer_slot[i] = -1;
         ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
+        if (ok && getenv("DS4_M5_RAM_TIER") && atoi(getenv("DS4_M5_RAM_TIER")) > 0) {
+            free(g->ssd_slots_host);
+            g->ssd_slots_host = ds4_gpu_host_alloc((uint64_t)T * K * sizeof(int32_t));
+            g->ram_tier = true; /* so free() uses the pinned path even on failure */
+            ok = g->ssd_slots_host != NULL;
+            g->ram_tier = false;
+            if (ok) ok = m5_ram_tier_init(g, m, w, (uint32_t)T);
+            if (!ok) g->ram_tier = true;
+        }
         if (ok) {
             fprintf(stderr, "ds4: Mistral 5 SSD expert cache: %u slots (%.2f GiB GPU pool, %s)\n",
                     g->ssd_n_slots,

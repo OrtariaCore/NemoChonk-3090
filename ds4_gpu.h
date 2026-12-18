@@ -81,6 +81,20 @@ int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *da
  * returns nonzero on success). */
 int ds4_gpu_host_register(void *ptr, uint64_t bytes);
 void ds4_gpu_host_unregister(void *ptr);
+/* Mistral 5 RAM expert tier (pinned host memory + async swaps). */
+void *ds4_gpu_host_alloc(uint64_t bytes);
+int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes);
+void ds4_gpu_host_free(void *ptr);
+int ds4_gpu_m5_expert_upload(ds4_gpu_tensor *pool, uint64_t offset, const void *src, uint64_t bytes);
+int ds4_gpu_m5_expert_swap(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                           uint64_t up_bytes, uint64_t dn_bytes,
+                           ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn, uint32_t scr_n,
+                           uint32_t n, const int32_t *vslot,
+                           void *const *ram_up, void *const *ram_dn);
+int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                           uint64_t up_bytes, uint64_t dn_bytes,
+                           uint32_t n, const int32_t *vslot,
+                           void *const *ram_up, void *const *ram_dn);
 int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes);
 int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                           const ds4_gpu_tensor *src, uint64_t src_offset,

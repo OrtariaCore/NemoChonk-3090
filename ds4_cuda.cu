@@ -3316,6 +3316,118 @@ extern "C" void ds4_gpu_host_unregister(void *ptr) {
     if (ptr) (void)cudaHostUnregister(ptr);
 }
 
+/* Async H2D on the legacy compute stream; data must be pinned and stay valid
+ * until the stream reaches the copy. */
+extern "C" int ds4_gpu_tensor_write_async(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
+    if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
+    return cuda_ok(cudaMemcpyAsync((char *)tensor->ptr + offset, data, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, (cudaStream_t)0), "tensor write async");
+}
+
+extern "C" void *ds4_gpu_host_alloc(uint64_t bytes) {
+    void *p = NULL;
+    if (!bytes) return NULL;
+    if (cudaHostAlloc(&p, (size_t)bytes, cudaHostAllocDefault) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return NULL;
+    }
+    return p;
+}
+
+extern "C" void ds4_gpu_host_free(void *ptr) {
+    if (ptr) (void)cudaFreeHost(ptr);
+}
+
+/* Mistral 5 RAM tier: two non-blocking copy streams.  H2D (RAM -> VRAM slot) is
+ * on the critical path; the legacy compute stream waits on its event.  The victim
+ * write-back (VRAM -> scratch -> RAM) runs on the D2H stream and overlaps later
+ * compute (PCIe is full duplex, the 3090 has two copy engines). */
+static cudaStream_t g_m5_h2d_stream, g_m5_d2h_stream;
+static cudaEvent_t  g_m5_h2d_ev[2], g_m5_d2h_ev[2];
+static uint32_t     g_m5_swap_batch;
+
+static int m5_swap_streams_init(void) {
+    if (g_m5_h2d_stream) return 1;
+    if (cudaStreamCreateWithFlags(&g_m5_h2d_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&g_m5_d2h_stream, cudaStreamNonBlocking) != cudaSuccess) return 0;
+    for (int i = 0; i < 2; i++) {
+        if (cudaEventCreateWithFlags(&g_m5_h2d_ev[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_m5_d2h_ev[i], cudaEventDisableTiming) != cudaSuccess) return 0;
+        (void)cudaEventRecord(g_m5_d2h_ev[i], g_m5_d2h_stream);
+    }
+    return 1;
+}
+
+extern "C" int ds4_gpu_m5_expert_upload(ds4_gpu_tensor *pool, uint64_t offset, const void *src, uint64_t bytes) {
+    if (!pool || !src || offset > pool->bytes || bytes > pool->bytes - offset) return 0;
+    return cuda_ok(cudaMemcpy((char *)pool->ptr + offset, src, (size_t)bytes, cudaMemcpyHostToDevice),
+                   "m5 expert upload");
+}
+
+/* Swap n experts: VRAM slot vslot[i] <-> RAM buffers ram_up[i]/ram_dn[i].
+ * After the call (in stream order) the VRAM slot holds the former RAM expert
+ * and the RAM buffers hold the former VRAM expert.  Batches of scr_n go
+ * through a ping-pong VRAM scratch (each half scr_n/2 slots). */
+extern "C" int ds4_gpu_m5_expert_swap(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                      uint64_t up_bytes, uint64_t dn_bytes,
+                                      ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn, uint32_t scr_n,
+                                      uint32_t n, const int32_t *vslot,
+                                      void *const *ram_up, void *const *ram_dn) {
+    if (!n) return 1;
+    if (!m5_swap_streams_init()) return 0;
+    const uint32_t half = scr_n / 2u ? scr_n / 2u : 1u;
+    char *up = (char *)up_pool->ptr, *dn = (char *)dn_pool->ptr;
+    char *su = (char *)scr_up->ptr, *sd = (char *)scr_dn->ptr;
+    /* RAW: an expert written back to RAM by an earlier call may be re-fetched now. */
+    if (g_m5_swap_batch &&
+        cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[(g_m5_swap_batch - 1u) & 1u], 0) != cudaSuccess) return 0;
+    for (uint32_t b0 = 0; b0 < n; b0 += half) {
+        const uint32_t bn = (n - b0) < half ? (n - b0) : half;
+        const uint32_t h = g_m5_swap_batch++ & 1u;
+        char *bsu = su + (uint64_t)h * half * up_bytes;
+        char *bsd = sd + (uint64_t)h * half * dn_bytes;
+        /* scratch half h must have been drained by its previous D2H batch */
+        if (cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[h], 0) != cudaSuccess) return 0;
+        for (uint32_t i = 0; i < bn; i++) {
+            const uint64_t v = (uint64_t)vslot[b0 + i];
+            if (cudaMemcpyAsync(bsu + i * up_bytes, up + v * up_bytes, up_bytes, cudaMemcpyDeviceToDevice, g_m5_h2d_stream) != cudaSuccess ||
+                cudaMemcpyAsync(bsd + i * dn_bytes, dn + v * dn_bytes, dn_bytes, cudaMemcpyDeviceToDevice, g_m5_h2d_stream) != cudaSuccess) return 0;
+        }
+        for (uint32_t i = 0; i < bn; i++) {
+            const uint64_t v = (uint64_t)vslot[b0 + i];
+            if (cudaMemcpyAsync(up + v * up_bytes, ram_up[b0 + i], up_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess ||
+                cudaMemcpyAsync(dn + v * dn_bytes, ram_dn[b0 + i], dn_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess) return 0;
+        }
+        if (cudaEventRecord(g_m5_h2d_ev[h], g_m5_h2d_stream) != cudaSuccess) return 0;
+        if (cudaStreamWaitEvent(g_m5_d2h_stream, g_m5_h2d_ev[h], 0) != cudaSuccess) return 0;
+        for (uint32_t i = 0; i < bn; i++) {
+            if (cudaMemcpyAsync(ram_up[b0 + i], bsu + i * up_bytes, up_bytes, cudaMemcpyDeviceToHost, g_m5_d2h_stream) != cudaSuccess ||
+                cudaMemcpyAsync(ram_dn[b0 + i], bsd + i * dn_bytes, dn_bytes, cudaMemcpyDeviceToHost, g_m5_d2h_stream) != cudaSuccess) return 0;
+        }
+        if (cudaEventRecord(g_m5_d2h_ev[h], g_m5_d2h_stream) != cudaSuccess) return 0;
+    }
+    /* compute (legacy stream 0) waits for the last H2D batch (stream order covers earlier ones) */
+    return cuda_ok(cudaStreamWaitEvent((cudaStream_t)0, g_m5_h2d_ev[(g_m5_swap_batch - 1u) & 1u], 0), "m5 swap wait");
+}
+
+/* Fill free VRAM slots from RAM (no write-back). */
+extern "C" int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                      uint64_t up_bytes, uint64_t dn_bytes,
+                                      uint32_t n, const int32_t *vslot,
+                                      void *const *ram_up, void *const *ram_dn) {
+    if (!n) return 1;
+    if (!m5_swap_streams_init()) return 0;
+    char *up = (char *)up_pool->ptr, *dn = (char *)dn_pool->ptr;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t v = (uint64_t)vslot[i];
+        if (cudaMemcpyAsync(up + v * up_bytes, ram_up[i], up_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess ||
+            cudaMemcpyAsync(dn + v * dn_bytes, ram_dn[i], dn_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess) return 0;
+    }
+    const uint32_t h = g_m5_swap_batch++ & 1u;
+    if (cudaEventRecord(g_m5_h2d_ev[h], g_m5_h2d_stream) != cudaSuccess) return 0;
+    return cuda_ok(cudaStreamWaitEvent((cudaStream_t)0, g_m5_h2d_ev[h], 0), "m5 fill wait");
+}
+
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
     int d = ds4_tensor_device_idx(tensor);
