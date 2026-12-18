@@ -91,6 +91,7 @@ int ds4_gpu_m5_expert_swap(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn, uint32_t scr_n,
                            uint32_t n, const int32_t *vslot,
                            void *const *ram_up, void *const *ram_dn);
+void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offset_elems);
 int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            uint64_t up_bytes, uint64_t dn_bytes,
                            uint32_t n, const int32_t *vslot,

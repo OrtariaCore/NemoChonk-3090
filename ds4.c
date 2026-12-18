@@ -64861,6 +64861,8 @@ typedef struct {
     int32_t        *ssd_layer_slot; /* [n_blocks * n_experts] -> slot or -1 */
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
+    uint32_t        ssd_t_cap;     /* T capacity of ssd_slots_host/gpu; expert->slot map lives at [ssd_t_cap*K, +NE) */
+    bool            ssd_xmap_ready; /* map uploaded for the current layer (prefill MMQ channel remap) */
     uint8_t        *ssd_stage_buf;
     bool            ssd_stage_pinned;
     uint64_t        ssd_stage_cap;
@@ -67764,6 +67766,17 @@ static uint64_t mistral5_payload_tensor_bytes(uint32_t rows) {
     return total;
 }
 
+/* DS4_M5_KV_F16=1: attention K/V cache stored as FP16 on the GPU (halves the
+ * 256K-context KV footprint); default FP32 (bit-identical to the reference). */
+static uint32_t m5_kv_elem_bytes(void) {
+    static int f16 = -1;
+    if (f16 < 0) {
+        const char *e = getenv("DS4_M5_KV_F16");
+        f16 = (e && atoi(e) > 0) ? 1 : 0;
+    }
+    return f16 ? 2u : 4u;
+}
+
 static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     const bool cpu_ok = s->m5_state_ready;
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -67821,7 +67834,7 @@ static int mistral5_session_save_payload(ds4_session *s, FILE *fp, char *err, si
 
     for (uint32_t il = 0; rc == 0 && il < g_ds4_m5.n_blocks; il++) {
         if (ds4_m5_is_attn(il)) {
-            const uint64_t kv_bytes = (uint64_t)rows * kv_dim * sizeof(float);
+            const uint64_t kv_bytes = (uint64_t)rows * kv_dim * (gpu_ok ? m5_kv_elem_bytes() : (uint32_t)sizeof(float));
             const uint64_t idx_bytes = (uint64_t)rows * g_ds4_m5.dsa_head_dim * sizeof(float);
             if (gpu_ok) {
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -67939,7 +67952,7 @@ static int mistral5_session_load_payload(ds4_session *s, FILE *fp, const uint32_
     int rc = 0;
     for (uint32_t il = 0; rc == 0 && il < g_ds4_m5.n_blocks; il++) {
         if (ds4_m5_is_attn(il)) {
-            const uint64_t kv_bytes = (uint64_t)rows * kv_dim * sizeof(float);
+            const uint64_t kv_bytes = (uint64_t)rows * kv_dim * (gpu_ok ? m5_kv_elem_bytes() : (uint32_t)sizeof(float));
             const uint64_t idx_bytes = (uint64_t)rows * g_ds4_m5.dsa_head_dim * sizeof(float);
             if (gpu_ok) {
 #ifdef DS4_HAS_MISTRAL5_GPU
@@ -74355,6 +74368,11 @@ static ds4_gpu_tensor *m5_alloc_i32(uint64_t n) {
     return ds4_gpu_tensor_alloc((n ? n : 1u) * sizeof(int32_t));
 }
 
+
+static ds4_gpu_tensor *m5_alloc_kv(uint64_t n) {
+    return ds4_gpu_tensor_alloc((n ? n : 1u) * m5_kv_elem_bytes());
+}
+
 static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4_tensor *w,
                               const ds4_gpu_tensor *x, uint32_t T) {
     const uint64_t in_dim = w->dim[0];
@@ -74937,6 +74955,25 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             else memcpy(dst, slots, (size_t)total * sizeof(int32_t));
         } else if (g->ram_tier) {
             ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
+            g->ssd_xmap_ready = false;
+            static int xmap_off = -1;
+            if (xmap_off < 0) xmap_off = getenv("DS4_M5_NO_XMAP") != NULL;
+            if (ok && !xmap_off && T > 8u && g->tp_world != 2u) {
+                int32_t *xmap = slots + (size_t)g->ssd_t_cap * K;
+                memset(xmap, 0, NE * sizeof(int32_t));
+                bool good = true;
+                for (uint32_t i = 0; i < total; i++) {
+                    const int32_t e = top_idx[i];
+                    if (e < 0) continue;
+                    if ((uint32_t)e >= NE) { good = false; break; }
+                    xmap[e] = slots[i];
+                }
+                if (good) {
+                    ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, (uint64_t)g->ssd_t_cap * K * sizeof(int32_t),
+                                                    xmap, (uint64_t)NE * sizeof(int32_t)) != 0;
+                    g->ssd_xmap_ready = ok;
+                }
+            }
         } else {
             ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
         }
@@ -75202,8 +75239,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     bool ok = true;
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
         if (ds4_m5_is_attn(il)) {
-            g->kv_k[il] = m5_alloc_f32((uint64_t)ctx_cap * KV_DIM);
-            g->kv_v[il] = m5_alloc_f32((uint64_t)ctx_cap * KV_DIM);
+            g->kv_k[il] = m5_alloc_kv((uint64_t)ctx_cap * KV_DIM);
+            g->kv_v[il] = m5_alloc_kv((uint64_t)ctx_cap * KV_DIM);
             ok = ok && g->kv_k[il] && g->kv_v[il];
             if (g_ds4_m5.dsa_n_head > 0) {
                 g->idx_k[il] = m5_alloc_f32((uint64_t)ctx_cap * g_ds4_m5.dsa_head_dim);
@@ -75261,7 +75298,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         const uint64_t stage_bytes = (uint64_t)K * (g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes);
         g->ssd_up_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_up_exp_bytes);
         g->ssd_dn_pool      = ds4_gpu_tensor_alloc((uint64_t)g->ssd_n_slots * g->ssd_dn_exp_bytes);
-        g->ssd_slots_gpu    = m5_alloc_i32(T * K);
+        g->ssd_slots_gpu    = m5_alloc_i32(T * K + DS4_N_EXPERT);
+        g->ssd_t_cap        = (uint32_t)T;
         g->ssd_slot_key     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
         g->ssd_slot_lru     = xcalloc((size_t)g->ssd_n_slots, sizeof(uint64_t));
         g->ssd_lru_prev     = xmalloc((size_t)g->ssd_n_slots * sizeof(int32_t));
@@ -75292,7 +75330,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
         if (ok && getenv("DS4_M5_RAM_TIER") && atoi(getenv("DS4_M5_RAM_TIER")) > 0) {
             free(g->ssd_slots_host);
-            g->ssd_slots_host = ds4_gpu_host_alloc((uint64_t)T * K * sizeof(int32_t));
+            g->ssd_slots_host = ds4_gpu_host_alloc(((uint64_t)T * K + DS4_N_EXPERT) * sizeof(int32_t));
             g->ram_tier = true; /* so free() uses the pinned path even on failure */
             ok = g->ssd_slots_host != NULL;
             g->ram_tier = false;
@@ -75329,8 +75367,8 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->mtp_y      = m5_alloc_f32(E);
         g->mtp_logits = m5_alloc_f32(V);
         if (w->m5_mtp_attn_q) {
-            g->mtp_kv_k = m5_alloc_f32((uint64_t)ctx_cap * KV_DIM);
-            g->mtp_kv_v = m5_alloc_f32((uint64_t)ctx_cap * KV_DIM);
+            g->mtp_kv_k = m5_alloc_kv((uint64_t)ctx_cap * KV_DIM);
+            g->mtp_kv_v = m5_alloc_kv((uint64_t)ctx_cap * KV_DIM);
             ok = ok && g->mtp_kv_k && g->mtp_kv_v;
             if (g_ds4_m5.dsa_n_head > 0 && w->m5_mtp_idx_wq_b) {
                 g->mtp_idx_k = m5_alloc_f32((uint64_t)ctx_cap * g_ds4_m5.dsa_head_dim);
@@ -75620,12 +75658,25 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T);
+                if (ok && g->ssd_xmap_ready) {
+                    /* Prefill: MMQ grid over the layer's NE experts (ids = router ids),
+                     * weights fetched from the slot pool through the uploaded map. */
+                    ds4_gpu_m5_set_moe_xmap(g->ssd_slots_gpu, (uint64_t)g->ssd_t_cap * K);
+                    ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
+                            g->top_idx, g->ssd_up_pool, l->ffn_up_exps->type,
+                            T, NE, K, LD, FE, g_ds4_m5.sqrelu_clamp);
+                    ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
+                            g->top_idx, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
+                            T, NE, K, FE, LD);
+                    ds4_gpu_m5_set_moe_xmap(NULL, 0);
+                } else {
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,
                         g->ssd_slots_gpu, g->ssd_up_pool, l->ffn_up_exps->type,
                         T, g->ssd_n_slots, K, LD, FE, g_ds4_m5.sqrelu_clamp);
                 ok = ok && ds4_gpu_m5_moe_experts_down_accum_buf_tensor(g->routed_acc, g->moe_h,
                         g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
                         T, g->ssd_n_slots, K, FE, LD);
+                }
             } else if (g->tp_world == 2u) {
                 const uint32_t low = NE / 2u;
                 const uint32_t exp_first = g->tp_rank == 1u ? low : 0u;

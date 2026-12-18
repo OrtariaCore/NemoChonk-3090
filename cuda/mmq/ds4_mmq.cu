@@ -1479,6 +1479,9 @@ extern "C" int ds4_mmq_mxfp4_dense(
 //   3. mul_mat_q_case<type> with ids_dst + expert_bounds - the matmul.
 // ----------------------------------------------------------------------------
 
+static const int32_t *g_ds4_mmq_xmap = nullptr;
+extern "C" void ds4_mmq_set_moe_xmap(const int32_t *dev_map) { g_ds4_mmq_xmap = dev_map; }
+
 namespace {
 
 template <ggml_type type>
@@ -1717,7 +1720,15 @@ int ds4_mmq_moe_impl(
         /*soa_blocks=*/soa_blocks,
     };
 
+    if (g_ds4_mmq_xmap) {
+        const int32_t *mp = g_ds4_mmq_xmap;
+        (void)cudaMemcpyToSymbolAsync(ds4_mmq_xmap_dev, &mp, sizeof(mp), 0, cudaMemcpyHostToDevice, stream);
+    }
     mul_mat_q_case<type>(*ctx, args, stream);
+    if (g_ds4_mmq_xmap) {
+        const int32_t *np = nullptr;
+        (void)cudaMemcpyToSymbolAsync(ds4_mmq_xmap_dev, &np, sizeof(np), 0, cudaMemcpyHostToDevice, stream);
+    }
 
     err = cudaGetLastError();
     if (err != cudaSuccess) {

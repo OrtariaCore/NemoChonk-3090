@@ -412,6 +412,26 @@ __global__ void kv_store_kernel(float *kv_k, float *kv_v,
     kv_v[dst] = v_in[src];
 }
 
+/* 10b. KV cache store, FP16 storage (DS4_M5_KV_F16=1) */
+__global__ void kv_store_f16_kernel(__half *kv_k, __half *kv_v,
+        const float *k_in, const float *v_in,
+        uint32_t T, uint32_t kv_dim, uint32_t pos0_arg, const uint32_t *d_pos0) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T || d >= kv_dim) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint64_t dst = (uint64_t)(pos0 + t) * kv_dim + d;
+    const uint64_t src = (uint64_t)t * kv_dim + d;
+    kv_k[dst] = __float2half_rn(k_in[src]);
+    kv_v[dst] = __float2half_rn(v_in[src]);
+}
+
+static bool m5_kv_f16(void) {
+    static int f16 = -1;
+    if (f16 < 0) { const char *e = getenv("DS4_M5_KV_F16"); f16 = (e && atoi(e) > 0) ? 1 : 0; }
+    return f16 != 0;
+}
+
 /* 11a. DSA indexer score pass (stride-looped for static CUDA Graph launch grid) */
 __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *wi,
         const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
@@ -434,6 +454,62 @@ __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *w
             if (dotp > 0.0f) s += wt[ih] * dotp;
         }
         scores[(uint64_t)t * stride + j] = s;
+    }
+}
+
+
+/* 11a'. Tiled DSA score pass: 64 keys x 4 heads per 256-thread block; the key tile
+ * is staged in shared memory (coalesced loads), each thread computes one (key, head)
+ * dot product sequentially over d (same order as dsa_scores_kernel), and the
+ * per-head ReLU-weighted sum is done in head order by the head-0 lane. Bit-identical. */
+#define M5_DSA_TK 64u
+__global__ void __launch_bounds__(256) dsa_scores_tiled_kernel(float *scores, const float *qi, const float *wi,
+        const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t ID, uint32_t top_k, uint32_t stride) {
+    /* IH == 4, ID == 128 */
+    const uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    if (seq_len <= top_k) return;
+    __shared__ float sh_k[M5_DSA_TK][129];
+    __shared__ float sh_q[4][129];
+    const uint32_t tid = threadIdx.x;
+    const float *qt = qi + (uint64_t)t * 4u * 128u;
+    for (uint32_t i = tid; i < 512u; i += 256u) sh_q[i >> 7][i & 127u] = qt[i];
+    const uint32_t kl = tid >> 2;       /* key within tile */
+    const uint32_t ih = tid & 3u;       /* head */
+    const float w_h = wi[(uint64_t)t * 4u + ih];
+    __syncthreads();
+    for (uint32_t j0 = blockIdx.x * M5_DSA_TK; j0 < seq_len; j0 += gridDim.x * M5_DSA_TK) {
+        const uint32_t nk = (seq_len - j0) < M5_DSA_TK ? (seq_len - j0) : M5_DSA_TK;
+        const float4 *src = (const float4 *)(idx_k + (uint64_t)j0 * 128u);
+        for (uint32_t i = tid; i < nk * 32u; i += 256u) {
+            const float4 v = src[i];
+            const uint32_t r = i >> 5, c = (i & 31u) * 4u;
+            sh_k[r][c] = v.x; sh_k[r][c + 1] = v.y; sh_k[r][c + 2] = v.z; sh_k[r][c + 3] = v.w;
+        }
+        __syncthreads();
+        float dotp = 0.0f;
+        if (kl < nk) {
+            for (uint32_t d = 0; d < 128u; d++) dotp += sh_q[ih][d] * sh_k[kl][d];
+        }
+        /* gather the 4 head dots of this key into lane ih==0 (lanes are consecutive) */
+        const float d1 = __shfl_down_sync(0xffffffffu, dotp, 1);
+        const float d2 = __shfl_down_sync(0xffffffffu, dotp, 2);
+        const float d3 = __shfl_down_sync(0xffffffffu, dotp, 3);
+        const float w1 = __shfl_down_sync(0xffffffffu, w_h, 1);
+        const float w2 = __shfl_down_sync(0xffffffffu, w_h, 2);
+        const float w3 = __shfl_down_sync(0xffffffffu, w_h, 3);
+        if (ih == 0 && kl < nk) {
+            float s = 0.0f;
+            if (dotp > 0.0f) s += w_h * dotp;
+            if (d1 > 0.0f) s += w1 * d1;
+            if (d2 > 0.0f) s += w2 * d2;
+            if (d3 > 0.0f) s += w3 * d3;
+            scores[(uint64_t)t * stride + j0 + kl] = s;
+        }
+        __syncthreads();
     }
 }
 
@@ -496,21 +572,39 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
         }
 
         const uint32_t thresh = sh_prefix;
-        /* Pass 1: emit all indices strictly greater than threshold */
-        for (uint32_t j = tid; j < seq_len; j += blockDim.x) {
-            if (f32_to_ord(sc[j]) > thresh) {
-                const uint32_t pos = atomicAdd(&sh_out_cnt, 1u);
-                if (pos < top_k) dst[pos] = (int32_t)j;
+        /* Deterministic ordered emission: indices > threshold in ascending order,
+         * then the lowest-index ties == threshold (same set as before, fixed order). */
+        {
+            __shared__ uint32_t sh_gt[8], sh_eq[8];
+            const uint32_t lane = tid & 31u, wid = tid >> 5u, nw = blockDim.x >> 5u;
+            const uint32_t seg = (((seq_len + nw - 1u) / nw) + 31u) & ~31u;
+            const uint32_t lo = wid * seg;
+            const uint32_t hi = (lo + seg) < seq_len ? (lo + seg) : seq_len;
+            uint32_t ngt = 0u, neq = 0u;
+            for (uint32_t j0 = lo; j0 < hi; j0 += 32u) {
+                const uint32_t j = j0 + lane;
+                const uint32_t u = j < hi ? f32_to_ord(sc[j]) : 0u;
+                ngt += __popc(__ballot_sync(0xffffffffu, j < hi && u > thresh));
+                neq += __popc(__ballot_sync(0xffffffffu, j < hi && u == thresh));
             }
-        }
-        __syncthreads();
-        /* Pass 2: fill remaining slots with lowest-index ties == threshold */
-        if (tid == 0) {
-            uint32_t cnt = sh_out_cnt;
-            for (uint32_t j = 0; j < seq_len && cnt < top_k; j++) {
-                if (f32_to_ord(sc[j]) == thresh) {
-                    dst[cnt++] = (int32_t)j;
-                }
+            if (lane == 0) { sh_gt[wid] = ngt; sh_eq[wid] = neq; }
+            __syncthreads();
+            uint32_t bgt = 0u, beq = 0u, G = 0u;
+            for (uint32_t w = 0; w < nw; w++) {
+                if (w < wid) { bgt += sh_gt[w]; beq += sh_eq[w]; }
+                G += sh_gt[w];
+            }
+            const uint32_t lmask = (1u << lane) - 1u;
+            for (uint32_t j0 = lo; j0 < hi; j0 += 32u) {
+                const uint32_t j = j0 + lane;
+                const uint32_t u = j < hi ? f32_to_ord(sc[j]) : 0u;
+                const bool gt = j < hi && u > thresh;
+                const bool eq = j < hi && u == thresh;
+                const uint32_t bg = __ballot_sync(0xffffffffu, gt);
+                const uint32_t be = __ballot_sync(0xffffffffu, eq);
+                if (gt) { const uint32_t pos = bgt + __popc(bg & lmask); if (pos < top_k) dst[pos] = (int32_t)j; }
+                if (eq) { const uint32_t pos = G + beq + __popc(be & lmask); if (pos < top_k) dst[pos] = (int32_t)j; }
+                bgt += __popc(bg); beq += __popc(be);
             }
         }
         return;
@@ -586,6 +680,109 @@ __global__ void attn_nope_mqa_kernel(float *out, const float *q,
         acc = acc * e_old + e_new * kv_v[kv_off];
         l_run = l_run * e_old + e_new;
         m_run = m_new;
+    }
+
+    out[((uint64_t)t * n_heads + h) * head_dim + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
+}
+
+
+/* 12b. Fast MQA attention, bit-identical to attn_nope_mqa_kernel.
+ * Phase 1 computes the scores of a chunk of keys in parallel (one warp per key)
+ * while reproducing exactly the reduction tree of block_sum (xor butterfly per
+ * 32-lane group, then sequential sum of the 8 group partials); phase 2 runs the
+ * same sequential online softmax per dimension, reading scores from shared mem.
+ * Requires head_dim == 256 and blockDim == 256. */
+#define M5_ATTN_CHUNK 2048u
+template<typename KVT>
+__device__ __forceinline__ float m5_kv_ld(const KVT *p);
+template<> __device__ __forceinline__ float m5_kv_ld<float>(const float *p) { return *p; }
+template<> __device__ __forceinline__ float m5_kv_ld<__half>(const __half *p) { return __half2float(*p); }
+
+template<typename KVT>
+__global__ void __launch_bounds__(256) attn_mqa_fast_kernel(float *out, const float *q,
+        const KVT *kv_k, const KVT *kv_v, const int32_t *sel,
+        uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t n_heads, uint32_t n_kv_heads, uint32_t dsa_top_k) {
+    const uint32_t head_dim = 256u;
+    const uint32_t h = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t d = threadIdx.x;
+    const uint32_t lane = d & 31u;
+    const uint32_t warp = d >> 5u;
+    if (t >= T || h >= n_heads) return;
+
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t kh = h / (n_heads / n_kv_heads);
+    const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const bool sparse = sel != NULL && seq_len > dsa_top_k;
+    const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
+    const float scale = rsqrtf((float)head_dim);
+    const int32_t *sel_t = sel ? (sel + (uint64_t)t * dsa_top_k) : NULL;
+
+    __shared__ float sh_sc[M5_ATTN_CHUNK];
+    __shared__ int32_t sh_pos[M5_ATTN_CHUNK];
+
+    const float *qt = q + ((uint64_t)t * n_heads + h) * head_dim;
+    float qv[8];
+#pragma unroll
+    for (int w = 0; w < 8; w++) qv[w] = qt[32 * w + lane];
+    const float qd = qt[d];
+
+    float m_run = -3.4e38f;
+    float l_run = 0.0f;
+    float acc = 0.0f;
+    const KVT *kbase = kv_k + (uint64_t)kh * head_dim;
+    const KVT *vbase = kv_v + (uint64_t)kh * head_dim + d;
+    (void)qd;
+
+    for (uint32_t c0 = 0; c0 < n_iter; c0 += M5_ATTN_CHUNK) {
+        const uint32_t cn = (n_iter - c0) < M5_ATTN_CHUNK ? (n_iter - c0) : M5_ATTN_CHUNK;
+        for (uint32_t i = warp; i < cn; i += 8u) {
+            const uint32_t it = c0 + i;
+            const int32_t pos = sparse ? sel_t[it] : (int32_t)it;
+            const bool valid = !(pos < 0 || (uint32_t)pos >= seq_len);
+            float s = 0.0f;
+            if (valid) {
+                const KVT *kj = kbase + (uint64_t)pos * kv_dim;
+                float p[8];
+#pragma unroll
+                for (int w = 0; w < 8; w++) p[w] = qv[w] * m5_kv_ld<KVT>(kj + 32 * w + lane);
+#pragma unroll
+                for (int dd = 16; dd; dd >>= 1) {
+#pragma unroll
+                    for (int w = 0; w < 8; w++) p[w] += __shfl_xor_sync(0xffffffffu, p[w], dd);
+                }
+                float r = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; w++) r += p[w];
+                s = r * scale;
+            }
+            if (lane == 0) { sh_sc[i] = s; sh_pos[i] = valid ? pos : -1; }
+        }
+        __syncthreads();
+        for (uint32_t i0 = 0; i0 < cn; i0 += 16u) {
+            float vv[16];
+#pragma unroll
+            for (uint32_t u = 0; u < 16u; u++) {
+                const int32_t pos = (i0 + u < cn) ? sh_pos[i0 + u] : -1;
+                vv[u] = pos >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)pos * kv_dim) : 0.0f;
+            }
+#pragma unroll
+            for (uint32_t u = 0; u < 16u; u++) {
+                if (i0 + u >= cn) break;
+                const int32_t pos = sh_pos[i0 + u];
+                if (pos < 0) continue;
+                const float score = sh_sc[i0 + u];
+                const float m_new = fmaxf(m_run, score);
+                const float e_old = expf(m_run - m_new);
+                const float e_new = expf(score - m_new);
+                acc = acc * e_old + e_new * vv[u];
+                l_run = l_run * e_old + e_new;
+                m_run = m_new;
+            }
+        }
+        __syncthreads();
     }
 
     out[((uint64_t)t * n_heads + h) * head_dim + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
@@ -1079,11 +1276,18 @@ extern "C" int ds4_gpu_m5_kv_store_tensor(
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
         uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0) {
     if (!n_tokens || !kv_dim) return 0;
-    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float)) ||
-        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * sizeof(float)) ||
+    const uint64_t kv_el = m5_gpu::m5_kv_f16() ? 2u : 4u;
+    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * kv_el) ||
+        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * kv_el) ||
         !m5_gpu::has_bytes(k_in, (uint64_t)n_tokens * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(v_in, (uint64_t)n_tokens * kv_dim * sizeof(float))) return 0;
     const dim3 grid((kv_dim + 255u) / 256u, n_tokens);
+    if (kv_el == 2u) {
+        m5_gpu::kv_store_f16_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
+            (__half *)kv_k->ptr, (__half *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
+            n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
+        return m5_gpu::ok_launch("Mistral 5 kv_store_f16");
+    }
     m5_gpu::kv_store_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
         (float *)kv_k->ptr, (float *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
         n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
@@ -1105,6 +1309,16 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
     const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : max_seq;
     const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
     const dim3 grid(bx ? bx : 1u, n_tokens);
+    static int dsa_old = -1;
+    if (dsa_old < 0) dsa_old = getenv("DS4_M5_DSA_OLD") != NULL;
+    if (!dsa_old && idx_heads == 4u && idx_head_dim == 128u) {
+        uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
+        if (tb > 1024u) tb = 1024u;
+        const dim3 g2(tb ? tb : 1u, n_tokens);
+        m5_gpu::dsa_scores_tiled_kernel<<<g2, 256, 0, cuda_decode_stream()>>>(
+            (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+    } else
     m5_gpu::dsa_scores_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
         (float *)scores->ptr, (const float *)qi->ptr, (const float *)wi->ptr, (const float *)idx_k->ptr,
         n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
@@ -1123,6 +1337,23 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     if (!m5_gpu::has_bytes(out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(q, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float))) return 0;
     const dim3 grid(n_heads, n_tokens);
+    static int use_old = -1;
+    if (use_old < 0) use_old = getenv("DS4_M5_ATTN_OLD") != NULL;
+    if (m5_gpu::m5_kv_f16()) {
+        if (head_dim != 256u || (n_heads % n_kv_heads) != 0) return 0;
+        m5_gpu::attn_mqa_fast_kernel<__half><<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)q->ptr, (const __half *)kv_k->ptr, (const __half *)kv_v->ptr,
+            sel ? (const int32_t *)sel->ptr : NULL,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+        return m5_gpu::ok_launch("Mistral 5 attn_mqa_fast_f16");
+    }
+    if (!use_old && head_dim == 256u && (n_heads % n_kv_heads) == 0) {
+        m5_gpu::attn_mqa_fast_kernel<float><<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr,
+            sel ? (const int32_t *)sel->ptr : NULL,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+        return m5_gpu::ok_launch("Mistral 5 attn_mqa_fast");
+    }
     m5_gpu::attn_nope_mqa_kernel<<<grid, head_dim, 0, cuda_decode_stream()>>>(
         (float *)out->ptr, (const float *)q->ptr, (const float *)kv_k->ptr, (const float *)kv_v->ptr,
         sel ? (const int32_t *)sel->ptr : NULL,
@@ -1160,6 +1391,17 @@ static bool m5_mmq_entries(uint32_t type, m5_mmq_moe_fn *vec, m5_mmq_moe_fn *mmq
     }
 }
 
+static bool g_m5_xmap_on = false;
+extern "C" void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offset_elems) {
+#ifndef __HIP_PLATFORM_AMD__
+    const int32_t *p = map ? ((const int32_t *)map->ptr + offset_elems) : NULL;
+    ds4_mmq_set_moe_xmap(p);
+    g_m5_xmap_on = p != NULL;
+#else
+    (void)map; (void)offset_elems;
+#endif
+}
+
 static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
@@ -1176,7 +1418,7 @@ static int m5_try_mxfp4_mmq_up(
         rc = mmq_fn(W, latent, ids, h_out,
                 (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)n_experts, (int)top_k, stream);
     }
-    if (rc != 0) return 0;
+    if (rc != 0) return g_m5_xmap_on ? -1 : 0;
     const uint32_t cnt = n_tokens * top_k * ff_exp;
     m5_gpu::sqrelu_kernel<<<(cnt + 255u) / 256u, 256, 0, stream>>>(h_out, cnt, clamp_scale);
     return m5_gpu::ok_launch("Mistral 5 moe_up_mmq_sqrelu") ? 1 : -1;
@@ -1214,7 +1456,7 @@ static int m5_try_mxfp4_mmq_down(
             return m5_gpu::ok_launch("Mistral 5 moe_down_mmq_sum") ? 1 : -1;
         }
     }
-    return 0;
+    return g_m5_xmap_on ? -1 : 0;
 }
 
 extern "C" int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
