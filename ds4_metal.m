@@ -55118,6 +55118,17 @@ int ds4_gpu_m5_gdp_gated_rms_tensor(
                        MTLSizeMake(n_groups, n_tokens, 1), MTLSizeMake(tg, 1, 1));
 }
 
+/* Metal keeps FP32 KV / indexer keys (FP8 rows are CUDA-only). */
+void ds4_gpu_m5_set_kv_mode(int kv_mode, int idx_fp8) { (void)kv_mode; (void)idx_fp8; }
+
+int ds4_gpu_m5_idx_key_store_tensor(
+        ds4_gpu_tensor *idx_k, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps) {
+    return ds4_gpu_m5_layernorm_tensor(idx_k, x, model_map, model_size, g_offset, b_offset,
+                                       n_tokens, dim, dst_row_offset, eps);
+}
+
 int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,

@@ -262,7 +262,11 @@ static float *mmq_down_scratch(size_t need_bytes, cudaStream_t stream) {
     }
     size_t alloc_bytes = 4u * 1024u * 1024u;
     if (alloc_bytes < need_bytes) alloc_bytes = need_bytes;
-    if (g_ptr[dev]) { (void)cudaFree(g_ptr[dev]); g_ptr[dev] = NULL; g_cap[dev] = 0; }
+    /* Never free the previous buffer: decode segment graphs (DS4_M5_SEG_GRAPH) captured
+     * during an earlier request bake its address, and a later long prefill grows the
+     * scratch -> replay on freed memory (illegal address on the first decoded token in
+     * ds4-server). The retired buffer is small (decode-sized, >= 4 MiB) and stays valid. */
+    g_ptr[dev] = NULL; g_cap[dev] = 0;
     float *p = NULL;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || !p) { (void)cudaGetLastError(); return NULL; }
     g_ptr[dev] = p;
@@ -419,7 +423,7 @@ __global__ void kv_store_kernel(float *kv_k, float *kv_v,
     kv_v[dst] = v_in[src];
 }
 
-/* 10b. KV cache store, FP16 storage (DS4_M5_KV_F16=1) */
+/* 10b. KV cache store, FP16 storage (DS4_M5_KV=f16) */
 __global__ void kv_store_f16_kernel(__half *kv_k, __half *kv_v,
         const float *k_in, const float *v_in,
         uint32_t T, uint32_t kv_dim, uint32_t pos0_arg, const uint32_t *d_pos0) {
@@ -433,10 +437,118 @@ __global__ void kv_store_f16_kernel(__half *kv_k, __half *kv_v,
     kv_v[dst] = __float2half_rn(v_in[src]);
 }
 
-static bool m5_kv_f16(void) {
-    static int f16 = -1;
-    if (f16 < 0) { const char *e = getenv("DS4_M5_KV_F16"); f16 = (e && atoi(e) > 0) ? 1 : 0; }
-    return f16 != 0;
+/* KV precision mode, pushed by ds4.c (m5_graph_alloc) so allocation sizes and
+ * kernels always agree: 0 = FP32 (reference), 1 = FP16, 2 = FP8 e4m3.
+ * 3 = INT8 (q8: symmetric, same row layout as FP8, scale = amax / 127).
+ * g_m5_idx_fp8: DSA indexer keys stored as 1 = FP8 e4m3 (fp8_indexer), 2 = INT8. */
+static int g_m5_kv_mode = 0;
+static int g_m5_idx_fp8 = 0;
+static bool m5_kv_f16(void) { return g_m5_kv_mode == 1; }
+static bool m5_kv_fp8(void) { return g_m5_kv_mode == 2; }
+static bool m5_kv_q8(void) { return g_m5_kv_mode == 3; }
+
+/* FP8 e4m3 (OCP "fn", max 448, no inf) with one FP32 scale per (token, head):
+ * an FP8 row is [kv_dim bytes of e4m3 | n_kv_heads FP32 scales] (260 bytes for
+ * 1 x 256), an indexer-key row is [128 bytes | 1 FP32 scale] (132 bytes), so a
+ * prefix of rows is contiguous (session snapshots stay plain byte spans).
+ * Stored scale s = amax / 448; value = e4m3(b) * s.
+ * Decode: the e4m3 byte is re-biased into an FP16 bit pattern (exact for normals
+ * and subnormals, no FTZ issue under --use_fast_math), worth e4m3(b) / 256. */
+#define M5_FP8_MAX 448.0f
+__device__ __forceinline__ float m5_fp8_dq(uint32_t b) {
+    const unsigned short h = (unsigned short)(((b & 0x80u) << 8) | ((b & 0x7fu) << 7));
+    return __half2float(__ushort_as_half(h));
+}
+/* float (already divided by the scale) -> e4m3, round-to-nearest-even, saturating. */
+__device__ __forceinline__ uint32_t m5_fp8_enc(float x) {
+    const uint32_t sgn = (__float_as_uint(x) >> 24) & 0x80u;
+    float a = fabsf(x);
+    if (!(a == a)) a = 0.0f;
+    a = fminf(a, M5_FP8_MAX);
+    if (a < 0.015625f) return sgn | __float2uint_rn(a * 512.0f); /* subnormal, step 2^-9 (8 -> 0x08) */
+    uint32_t u = __float_as_uint(a);
+    u += 0x7FFFFu + ((u >> 20) & 1u);
+    uint32_t r = ((((u >> 23) - 127u + 7u)) << 3) | ((u >> 20) & 7u);
+    if (r > 0x7Eu) r = 0x7Eu;
+    return sgn | r;
+}
+__device__ __forceinline__ float m5_block_amax(float v, float *sh) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31u) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float r = sh[0];
+    for (uint32_t i = 1; i < (blockDim.x + 31u) / 32u; i++) r = fmaxf(r, sh[i]);
+    __syncthreads();
+    return r;
+}
+
+/* 10c. KV cache store, FP8 rows. grid (n_kv, T, 2 = K/V), block 256 (head_dim <= 256). */
+template<bool Q8>
+__global__ void __launch_bounds__(256) kv_store_fp8_kernel(uint8_t *kv_k, uint8_t *kv_v,
+        const float *k_in, const float *v_in,
+        uint32_t T, uint32_t n_kv, uint32_t head_dim, uint32_t pos0_arg, const uint32_t *d_pos0) {
+    const uint32_t kh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    if (t >= T) return;
+    __shared__ float sh[8];
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t kv_dim = n_kv * head_dim, row = kv_dim + 4u * n_kv;
+    const float *src = (blockIdx.z ? v_in : k_in) + (uint64_t)t * kv_dim + (uint64_t)kh * head_dim;
+    uint8_t *dst = (blockIdx.z ? kv_v : kv_k) + (uint64_t)(pos0 + t) * row;
+    const float x = d < head_dim ? src[d] : 0.0f;
+    const float amax = m5_block_amax(fabsf(x), sh);
+    const float qmax = Q8 ? 127.0f : M5_FP8_MAX;
+    const float s = amax > 0.0f ? amax / qmax : 1.0f;
+    const float inv = amax > 0.0f ? qmax / amax : 0.0f;
+    if (d < head_dim) dst[(uint64_t)kh * head_dim + d] =
+        Q8 ? (uint8_t)(int8_t)max(-127, min(127, __float2int_rn(x * inv))) : (uint8_t)m5_fp8_enc(x * inv);
+    if (d == 0) *(float *)(dst + kv_dim + 4u * kh) = s;
+}
+
+/* 10d. Fused LayerNorm(+bias) -> FP8 indexer-key row (D <= 256, row D + 4 bytes). */
+template<bool Q8>
+__global__ void __launch_bounds__(256) layernorm_fp8_kernel(uint8_t *out, const float *x,
+        const float *g, const float *b,
+        uint32_t T, uint32_t D, uint32_t dst_row_offset, const uint32_t *d_row_off, float eps) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t row_off = d_row_off ? *d_row_off : dst_row_offset;
+    __shared__ float sh_sum[8];
+    const float *xt = x + (uint64_t)t * D;
+    uint8_t *yt = out + (uint64_t)(row_off + t) * (D + 4u);
+    const uint32_t d = threadIdx.x;
+    float s1 = 0.0f;
+    for (uint32_t i = d; i < D; i += blockDim.x) s1 += xt[i];
+    const float mean = block_sum(s1, sh_sum) / (float)D;
+    float s2 = 0.0f;
+    for (uint32_t i = d; i < D; i += blockDim.x) {
+        const float diff = xt[i] - mean;
+        s2 += diff * diff;
+    }
+    const float inv = rsqrtf(block_sum(s2, sh_sum) / (float)D + eps);
+    const float y = d < D ? (xt[d] - mean) * inv * g[d] + b[d] : 0.0f;
+    const float amax = m5_block_amax(fabsf(y), sh_sum);
+    const float qmax = Q8 ? 127.0f : M5_FP8_MAX;
+    const float iq = amax > 0.0f ? qmax / amax : 0.0f;
+    if (d < D) yt[d] = Q8 ? (uint8_t)(int8_t)max(-127, min(127, __float2int_rn(y * iq))) : (uint8_t)m5_fp8_enc(y * iq);
+    if (d == 0) *(float *)(yt + D) = amax > 0.0f ? amax / qmax : 1.0f;
+}
+
+/* Indexer-key tile loader: 4 consecutive dims of key j as a float4. FP32 keys
+ * are [j][128] floats; FP8 keys are [j][132 bytes] (128 e4m3 + FP32 scale). */
+template<int IM>
+__device__ __forceinline__ float4 m5_idxk_ld4(const void *idx_k, uint32_t j, uint32_t c4) {
+    if (IM == 0) return ((const float4 *)idx_k)[(uint64_t)j * 32u + c4];
+    const uint8_t *r = (const uint8_t *)idx_k + (uint64_t)j * 132u;
+    const uint32_t w = *(const uint32_t *)(r + 4u * c4);
+    if (IM == 2) {
+        const float s = *(const float *)(r + 128u);
+        return make_float4((float)(int8_t)(w & 0xffu) * s, (float)(int8_t)((w >> 8) & 0xffu) * s,
+                           (float)(int8_t)((w >> 16) & 0xffu) * s, (float)(int8_t)(w >> 24) * s);
+    }
+    const float s = *(const float *)(r + 128u) * 256.0f;
+    return make_float4(m5_fp8_dq(w & 0xffu) * s, m5_fp8_dq((w >> 8) & 0xffu) * s,
+                       m5_fp8_dq((w >> 16) & 0xffu) * s, m5_fp8_dq(w >> 24) * s);
 }
 
 /* 11a. DSA indexer score pass (stride-looped for static CUDA Graph launch grid) */
@@ -470,8 +582,9 @@ __global__ void dsa_scores_kernel(float *scores, const float *qi, const float *w
  * dot product sequentially over d (same order as dsa_scores_kernel), and the
  * per-head ReLU-weighted sum is done in head order by the head-0 lane. Bit-identical. */
 #define M5_DSA_TK 64u
+template<int IM>
 __global__ void __launch_bounds__(256) dsa_scores_tiled_kernel(float *scores, const float *qi, const float *wi,
-        const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        const void *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t ID, uint32_t top_k, uint32_t stride) {
     /* IH == 4, ID == 128 */
     const uint32_t t = blockIdx.y;
@@ -490,9 +603,8 @@ __global__ void __launch_bounds__(256) dsa_scores_tiled_kernel(float *scores, co
     __syncthreads();
     for (uint32_t j0 = blockIdx.x * M5_DSA_TK; j0 < seq_len; j0 += gridDim.x * M5_DSA_TK) {
         const uint32_t nk = (seq_len - j0) < M5_DSA_TK ? (seq_len - j0) : M5_DSA_TK;
-        const float4 *src = (const float4 *)(idx_k + (uint64_t)j0 * 128u);
         for (uint32_t i = tid; i < nk * 32u; i += 256u) {
-            const float4 v = src[i];
+            const float4 v = m5_idxk_ld4<IM>(idx_k, j0 + (i >> 5), i & 31u);
             const uint32_t r = i >> 5, c = (i & 31u) * 4u;
             sh_k[r][c] = v.x; sh_k[r][c + 1] = v.y; sh_k[r][c + 2] = v.z; sh_k[r][c + 3] = v.w;
         }
@@ -526,8 +638,9 @@ __global__ void __launch_bounds__(256) dsa_scores_tiled_kernel(float *scores, co
  * traffic than dsa_scores_tiled_kernel). Same per-(token,key,head) sequential
  * dot over d and same head-ordered ReLU-weighted sum: bit-identical. */
 #define M5_DSA_TT 8u
+template<int IM>
 __global__ void __launch_bounds__(256) dsa_scores_tiled8_kernel(float *scores, const float *qi, const float *wi,
-        const float *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        const void *idx_k, uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t top_k, uint32_t stride) {
     const uint32_t t0 = blockIdx.y * M5_DSA_TT;
     if (t0 >= T) return;
@@ -554,10 +667,9 @@ __global__ void __launch_bounds__(256) dsa_scores_tiled8_kernel(float *scores, c
     __syncthreads();
     for (uint32_t j0 = blockIdx.x * M5_DSA_TK; j0 < seq_max; j0 += gridDim.x * M5_DSA_TK) {
         const uint32_t nk = (seq_max - j0) < M5_DSA_TK ? (seq_max - j0) : M5_DSA_TK;
-        const float4 *src = (const float4 *)(idx_k + (uint64_t)j0 * 128u);
         for (uint32_t i = tid; i < nk * 32u; i += 256u) {
             const uint32_t r = i >> 5, c = (i & 31u) * 4u;
-            *(float4 *)&sh_k[r * 128u + (c ^ ((r & 7u) << 2))] = src[i];
+            *(float4 *)&sh_k[r * 128u + (c ^ ((r & 7u) << 2))] = m5_idxk_ld4<IM>(idx_k, j0 + r, i & 31u);
         }
         __syncthreads();
         float dotp[M5_DSA_TT];
@@ -892,6 +1004,25 @@ template<typename KVT>
 __device__ __forceinline__ float m5_kv_ld(const KVT *p);
 template<> __device__ __forceinline__ float m5_kv_ld<float>(const float *p) { return *p; }
 template<> __device__ __forceinline__ float m5_kv_ld<__half>(const __half *p) { return __half2float(*p); }
+template<> __device__ __forceinline__ float m5_kv_ld<uint8_t>(const uint8_t *p) { return m5_fp8_dq(*p); }
+template<> __device__ __forceinline__ float m5_kv_ld<int8_t>(const int8_t *p) { return (float)*p; }
+/* Row stride (elements) and per-(row, head) dequant scale: FP32/FP16 rows are
+ * kv_dim wide with scale 1 (multiplying by 1.0f is exact, so these paths stay
+ * bit-identical); FP8 rows carry n_kv FP32 scales after the kv_dim bytes. */
+template<typename KVT>
+__device__ __forceinline__ uint32_t m5_kv_row(uint32_t kv_dim, uint32_t n_kv) { (void)n_kv; return kv_dim; }
+template<> __device__ __forceinline__ uint32_t m5_kv_row<uint8_t>(uint32_t kv_dim, uint32_t n_kv) { return kv_dim + 4u * n_kv; }
+template<> __device__ __forceinline__ uint32_t m5_kv_row<int8_t>(uint32_t kv_dim, uint32_t n_kv) { return kv_dim + 4u * n_kv; }
+template<typename KVT>
+__device__ __forceinline__ float m5_kv_rs(const KVT *base, int32_t pos, uint32_t row, uint32_t kv_dim, uint32_t kh) {
+    (void)base; (void)pos; (void)row; (void)kv_dim; (void)kh; return 1.0f;
+}
+template<> __device__ __forceinline__ float m5_kv_rs<uint8_t>(const uint8_t *base, int32_t pos, uint32_t row, uint32_t kv_dim, uint32_t kh) {
+    return *(const float *)(base + (uint64_t)pos * row + kv_dim + 4u * kh) * 256.0f;
+}
+template<> __device__ __forceinline__ float m5_kv_rs<int8_t>(const int8_t *base, int32_t pos, uint32_t row, uint32_t kv_dim, uint32_t kh) {
+    return *(const float *)((const uint8_t *)base + (uint64_t)pos * row + kv_dim + 4u * kh);
+}
 
 template<typename KVT>
 __global__ void __launch_bounds__(256) attn_mqa_fast_kernel(float *out, const float *q,
@@ -909,6 +1040,7 @@ __global__ void __launch_bounds__(256) attn_mqa_fast_kernel(float *out, const fl
     const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
     const uint32_t kh = h / (n_heads / n_kv_heads);
     const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t row = m5_kv_row<KVT>(kv_dim, n_kv_heads);
     const uint32_t seq_len = pos0 + t + 1u;
     const bool sparse = sel != NULL && seq_len > dsa_top_k;
     const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
@@ -939,7 +1071,7 @@ __global__ void __launch_bounds__(256) attn_mqa_fast_kernel(float *out, const fl
             const bool valid = !(pos < 0 || (uint32_t)pos >= seq_len);
             float s = 0.0f;
             if (valid) {
-                const KVT *kj = kbase + (uint64_t)pos * kv_dim;
+                const KVT *kj = kbase + (uint64_t)pos * row;
                 float p[8];
 #pragma unroll
                 for (int w = 0; w < 8; w++) p[w] = qv[w] * m5_kv_ld<KVT>(kj + 32 * w + lane);
@@ -951,7 +1083,7 @@ __global__ void __launch_bounds__(256) attn_mqa_fast_kernel(float *out, const fl
                 float r = 0.0f;
 #pragma unroll
                 for (int w = 0; w < 8; w++) r += p[w];
-                s = r * scale;
+                s = r * scale * m5_kv_rs<KVT>(kv_k, pos, row, kv_dim, kh);
             }
             if (lane == 0) { sh_sc[i] = s; sh_pos[i] = valid ? pos : -1; }
         }
@@ -961,7 +1093,7 @@ __global__ void __launch_bounds__(256) attn_mqa_fast_kernel(float *out, const fl
 #pragma unroll
             for (uint32_t u = 0; u < 16u; u++) {
                 const int32_t pos = (i0 + u < cn) ? sh_pos[i0 + u] : -1;
-                vv[u] = pos >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)pos * kv_dim) : 0.0f;
+                vv[u] = pos >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)pos * row) * m5_kv_rs<KVT>(kv_v, pos, row, kv_dim, kh) : 0.0f;
             }
 #pragma unroll
             for (uint32_t u = 0; u < 16u; u++) {
@@ -1165,8 +1297,9 @@ __global__ void __launch_bounds__(32) attn_dec_accum_kernel(float *out,
  * accumulation blocks (head, token, 8 dim slices) redo the exact prefix max
  * and the e_old/e_new factors themselves (cheap) and prefetch the factors of
  * the next group of 16 keys in registers together with V. */
+template<typename KVT>
 __global__ void __launch_bounds__(256) attn_dec_scores3_kernel(float *scr, int32_t *scr_pos,
-        const float *q, const void *kv_k_v, int kv_f16, const int32_t *sel,
+        const float *q, const KVT *kv_k, const int32_t *sel,
         uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
         uint32_t n_heads, uint32_t n_kv_heads, uint32_t dsa_top_k) {
     const uint32_t head_dim = 256u;
@@ -1176,6 +1309,7 @@ __global__ void __launch_bounds__(256) attn_dec_scores3_kernel(float *scr, int32
     const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
     const uint32_t kh = h / (n_heads / n_kv_heads);
     const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t row = m5_kv_row<KVT>(kv_dim, n_kv_heads);
     const uint32_t seq_len = pos0 + t + 1u;
     const bool sparse = sel != NULL && seq_len > dsa_top_k;
     const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
@@ -1200,25 +1334,15 @@ __global__ void __launch_bounds__(256) attn_dec_scores3_kernel(float *scr, int32
         float p[8], r8[8];
 #pragma unroll
         for (int w = 0; w < 8; w++) { p[w] = 0.0f; r8[w] = 0.0f; }
-        if (kv_f16) {
-            const __half *kb = (const __half *)kv_k_v + kofs;
+        {
+            const KVT *kb = kv_k + kofs;
             if (pa >= 0) {
 #pragma unroll
-                for (int w = 0; w < 8; w++) p[w] = qv[w] * __half2float(kb[(uint64_t)pa * kv_dim + 32 * w + lane]);
+                for (int w = 0; w < 8; w++) p[w] = qv[w] * m5_kv_ld<KVT>(kb + (uint64_t)pa * row + 32 * w + lane);
             }
             if (pb >= 0) {
 #pragma unroll
-                for (int w = 0; w < 8; w++) r8[w] = qv[w] * __half2float(kb[(uint64_t)pb * kv_dim + 32 * w + lane]);
-            }
-        } else {
-            const float *kb = (const float *)kv_k_v + kofs;
-            if (pa >= 0) {
-#pragma unroll
-                for (int w = 0; w < 8; w++) p[w] = qv[w] * kb[(uint64_t)pa * kv_dim + 32 * w + lane];
-            }
-            if (pb >= 0) {
-#pragma unroll
-                for (int w = 0; w < 8; w++) r8[w] = qv[w] * kb[(uint64_t)pb * kv_dim + 32 * w + lane];
+                for (int w = 0; w < 8; w++) r8[w] = qv[w] * m5_kv_ld<KVT>(kb + (uint64_t)pb * row + 32 * w + lane);
             }
         }
 #pragma unroll
@@ -1233,8 +1357,8 @@ __global__ void __launch_bounds__(256) attn_dec_scores3_kernel(float *scr, int32
 #pragma unroll
         for (int w = 0; w < 8; w++) { ra += p[w]; rb += r8[w]; }
         if (lane == 0) {
-            sc[i] = pa >= 0 ? ra * scale : 0.0f; ps[i] = pa;
-            if (ib < hi) { sc[ib] = pb >= 0 ? rb * scale : 0.0f; ps[ib] = pb; }
+            sc[i] = pa >= 0 ? ra * scale * m5_kv_rs<KVT>(kv_k, pa, row, kv_dim, kh) : 0.0f; ps[i] = pa;
+            if (ib < hi) { sc[ib] = pb >= 0 ? rb * scale * m5_kv_rs<KVT>(kv_k, pb, row, kv_dim, kh) : 0.0f; ps[ib] = pb; }
         }
     }
 }
@@ -1252,6 +1376,7 @@ __global__ void __launch_bounds__(32) attn_dec_accum3_kernel(float *out,
     const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
     const uint32_t kh = h / (n_heads / n_kv_heads);
     const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t row = m5_kv_row<KVT>(kv_dim, n_kv_heads);
     const uint32_t seq_len = pos0 + t + 1u;
     const bool sparse = sel != NULL && seq_len > dsa_top_k;
     const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
@@ -1288,7 +1413,7 @@ __global__ void __launch_bounds__(32) attn_dec_accum3_kernel(float *out,
 #pragma unroll
     for (uint32_t u = 0; u < 32u; u++) {
         const int32_t p0 = u < n_iter ? s_ps[u] : -1;
-        vv[u] = p0 >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)p0 * kv_dim) : 0.0f;
+        vv[u] = p0 >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)p0 * row) * m5_kv_rs<KVT>(kv_v, p0, row, kv_dim, kh) : 0.0f;
     }
     for (uint32_t c = 0; c < n_iter; c += 32u) {
         float vn[32];
@@ -1296,7 +1421,7 @@ __global__ void __launch_bounds__(32) attn_dec_accum3_kernel(float *out,
         for (uint32_t u = 0; u < 32u; u++) {
             const uint32_t j = c + 32u + u;
             const int32_t pn = j < n_iter ? s_ps[j] : -1;
-            vn[u] = pn >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)pn * kv_dim) : 0.0f;
+            vn[u] = pn >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)pn * row) * m5_kv_rs<KVT>(kv_v, pn, row, kv_dim, kh) : 0.0f;
         }
         float fo[32], fn[32]; int32_t pp[32];
 #pragma unroll
@@ -1816,18 +1941,41 @@ extern "C" int ds4_gpu_m5_gdp_gated_rms_tensor(
     return m5_gpu::ok_launch("Mistral 5 gdp_gated_rms");
 }
 
+extern "C" void ds4_gpu_m5_set_kv_mode(int kv_mode, int idx_fp8) {
+    m5_gpu::g_m5_kv_mode = kv_mode;
+    m5_gpu::g_m5_idx_fp8 = (idx_fp8 >= 0 && idx_fp8 <= 2) ? idx_fp8 : 0;
+}
+
 extern "C" int ds4_gpu_m5_kv_store_tensor(
         ds4_gpu_tensor *kv_k, ds4_gpu_tensor *kv_v,
         const ds4_gpu_tensor *k_in, const ds4_gpu_tensor *v_in,
         uint32_t n_tokens, uint32_t kv_dim, uint32_t pos0) {
     if (!n_tokens || !kv_dim) return 0;
-    const uint64_t kv_el = m5_gpu::m5_kv_f16() ? 2u : 4u;
-    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * kv_dim * kv_el) ||
-        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * kv_dim * kv_el) ||
+    const bool q8 = m5_gpu::m5_kv_q8();
+    const bool fp8 = m5_gpu::m5_kv_fp8() || q8;
+    /* FP8 / INT8 rows: kv_dim bytes + one FP32 scale per 256-wide head */
+    const uint32_t n_kv = (kv_dim + 255u) / 256u;
+    const uint64_t row_bytes = fp8 ? (uint64_t)kv_dim + 4u * n_kv
+                                   : (uint64_t)kv_dim * (m5_gpu::m5_kv_f16() ? 2u : 4u);
+    if (!m5_gpu::has_bytes(kv_k, (uint64_t)(pos0 + n_tokens) * row_bytes) ||
+        !m5_gpu::has_bytes(kv_v, (uint64_t)(pos0 + n_tokens) * row_bytes) ||
         !m5_gpu::has_bytes(k_in, (uint64_t)n_tokens * kv_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(v_in, (uint64_t)n_tokens * kv_dim * sizeof(float))) return 0;
+    if (fp8) {
+        if (kv_dim != n_kv * 256u) return 0;
+        const dim3 g8(n_kv, n_tokens, 2u);
+        if (q8)
+            m5_gpu::kv_store_fp8_kernel<true><<<g8, 256, 0, cuda_decode_stream()>>>(
+                (uint8_t *)kv_k->ptr, (uint8_t *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
+                n_tokens, n_kv, 256u, pos0, m5_gpu::g_m5_d_pos0);
+        else
+            m5_gpu::kv_store_fp8_kernel<false><<<g8, 256, 0, cuda_decode_stream()>>>(
+                (uint8_t *)kv_k->ptr, (uint8_t *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
+                n_tokens, n_kv, 256u, pos0, m5_gpu::g_m5_d_pos0);
+        return m5_gpu::ok_launch("Mistral 5 kv_store_fp8");
+    }
     const dim3 grid((kv_dim + 255u) / 256u, n_tokens);
-    if (kv_el == 2u) {
+    if (m5_gpu::m5_kv_f16()) {
         m5_gpu::kv_store_f16_kernel<<<grid, 256, 0, cuda_decode_stream()>>>(
             (__half *)kv_k->ptr, (__half *)kv_v->ptr, (const float *)k_in->ptr, (const float *)v_in->ptr,
             n_tokens, kv_dim, pos0, m5_gpu::g_m5_d_pos0);
@@ -1839,6 +1987,40 @@ extern "C" int ds4_gpu_m5_kv_store_tensor(
     return m5_gpu::ok_launch("Mistral 5 kv_store");
 }
 
+/* DSA indexer-key store: LayerNorm(+bias) into row pos0.. of idx_k, as FP32 rows
+ * or (fp8_indexer) FP8 rows of dim + 4 bytes. dst_row_offset == UINT32_MAX means
+ * "use the decode-graph device position", as for ds4_gpu_m5_layernorm_tensor. */
+extern "C" int ds4_gpu_m5_layernorm_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
+extern "C" int ds4_gpu_m5_idx_key_store_tensor(
+        ds4_gpu_tensor *idx_k, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
+        uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps) {
+    if (!m5_gpu::g_m5_idx_fp8)
+        return ds4_gpu_m5_layernorm_tensor(idx_k, x, model_map, model_size, g_offset, b_offset,
+                                           n_tokens, dim, dst_row_offset, eps);
+    if (!n_tokens || !dim || dim > 256u) return 0;
+    const bool use_dpos = (dst_row_offset == UINT32_MAX && m5_gpu::g_m5_d_pos0 != NULL);
+    const uint64_t row = (uint64_t)dim + 4u;
+    const uint64_t min_out = use_dpos ? (uint64_t)n_tokens * row : (uint64_t)(dst_row_offset + n_tokens) * row;
+    if (!m5_gpu::has_bytes(idx_k, min_out) ||
+        !m5_gpu::has_bytes(x, (uint64_t)n_tokens * dim * sizeof(float))) return 0;
+    const float *gw = (const float *)m5_gpu::weight_ptr(model_map, model_size, g_offset, (uint64_t)dim * sizeof(float));
+    const float *bw = (const float *)m5_gpu::weight_ptr(model_map, model_size, b_offset, (uint64_t)dim * sizeof(float));
+    if (!gw || !bw) return 0;
+    if (m5_gpu::g_m5_idx_fp8 == 2)
+        m5_gpu::layernorm_fp8_kernel<true><<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+            (uint8_t *)idx_k->ptr, (const float *)x->ptr, gw, bw, n_tokens, dim,
+            use_dpos ? 0u : dst_row_offset, use_dpos ? m5_gpu::g_m5_d_pos0 : NULL, eps);
+    else
+        m5_gpu::layernorm_fp8_kernel<false><<<n_tokens, 256, 0, cuda_decode_stream()>>>(
+            (uint8_t *)idx_k->ptr, (const float *)x->ptr, gw, bw, n_tokens, dim,
+            use_dpos ? 0u : dst_row_offset, use_dpos ? m5_gpu::g_m5_d_pos0 : NULL, eps);
+    return m5_gpu::ok_launch("Mistral 5 layernorm_fp8");
+}
+
 extern "C" int ds4_gpu_m5_dsa_select_tensor(
         ds4_gpu_tensor *sel, ds4_gpu_tensor *scores,
         const ds4_gpu_tensor *qi, const ds4_gpu_tensor *wi, const ds4_gpu_tensor *idx_k,
@@ -1848,7 +2030,11 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
     if (!m5_gpu::has_bytes(sel, (uint64_t)n_tokens * top_k * sizeof(int32_t)) ||
         !m5_gpu::has_bytes(qi, (uint64_t)n_tokens * idx_heads * idx_head_dim * sizeof(float)) ||
         !m5_gpu::has_bytes(wi, (uint64_t)n_tokens * idx_heads * sizeof(float)) ||
-        !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * idx_head_dim * sizeof(float))) return 0;
+        !m5_gpu::has_bytes(idx_k, (uint64_t)max_seq * (m5_gpu::g_m5_idx_fp8 ? (uint64_t)idx_head_dim + 4u
+                                                                             : (uint64_t)idx_head_dim * sizeof(float)))) return 0;
+    const bool ifp8 = m5_gpu::g_m5_idx_fp8 != 0;
+    const int im = m5_gpu::g_m5_idx_fp8;
+    if (ifp8 && (idx_heads != 4u || idx_head_dim != 128u)) return 0; /* FP8 keys: tiled kernels only */
     /* Process tokens in sub-chunks so that sub * max_seq floats fit the scores buffer. */
     const uint64_t cap_f = scores->bytes / sizeof(float);
     uint32_t sub = (uint32_t)(cap_f / max_seq);
@@ -1865,20 +2051,32 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
         const float *wi_p = (const float *)wi->ptr + (uint64_t)t0 * idx_heads;
         int32_t *sel_p = (int32_t *)sel->ptr + (uint64_t)t0 * top_k;
         const uint32_t span = m5_gpu::g_m5_d_pos0 ? stride : (p0 + nt);
-        if (!dsa_old && idx_heads == 4u && idx_head_dim == 128u && nt >= 4u && !m5_gpu::g_m5_exact) {
+        if ((!dsa_old || ifp8) && idx_heads == 4u && idx_head_dim == 128u && nt >= 4u && !m5_gpu::g_m5_exact) {
             uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
             if (tb > 1024u) tb = 1024u;
             const dim3 g8(tb ? tb : 1u, (nt + M5_DSA_TT - 1u) / M5_DSA_TT);
-            m5_gpu::dsa_scores_tiled8_kernel<<<g8, 256, 0, cuda_decode_stream()>>>(
-                (float *)scores->ptr, qi_p, wi_p, (const float *)idx_k->ptr,
-                nt, p0, m5_gpu::g_m5_d_pos0, top_k, stride);
-        } else if (!dsa_old && idx_heads == 4u && idx_head_dim == 128u) {
+            if (im == 2)
+                m5_gpu::dsa_scores_tiled8_kernel<2><<<g8, 256, 0, cuda_decode_stream()>>>(
+                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, top_k, stride);
+            else if (im == 1)
+                m5_gpu::dsa_scores_tiled8_kernel<1><<<g8, 256, 0, cuda_decode_stream()>>>(
+                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, top_k, stride);
+            else
+                m5_gpu::dsa_scores_tiled8_kernel<0><<<g8, 256, 0, cuda_decode_stream()>>>(
+                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, top_k, stride);
+        } else if ((!dsa_old || ifp8) && idx_heads == 4u && idx_head_dim == 128u) {
             uint32_t tb = (span + M5_DSA_TK - 1u) / M5_DSA_TK;
             if (tb > 1024u) tb = 1024u;
             const dim3 g2(tb ? tb : 1u, nt);
-            m5_gpu::dsa_scores_tiled_kernel<<<g2, 256, 0, cuda_decode_stream()>>>(
-                (float *)scores->ptr, qi_p, wi_p, (const float *)idx_k->ptr,
-                nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+            if (im == 2)
+                m5_gpu::dsa_scores_tiled_kernel<2><<<g2, 256, 0, cuda_decode_stream()>>>(
+                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+            else if (im == 1)
+                m5_gpu::dsa_scores_tiled_kernel<1><<<g2, 256, 0, cuda_decode_stream()>>>(
+                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
+            else
+                m5_gpu::dsa_scores_tiled_kernel<0><<<g2, 256, 0, cuda_decode_stream()>>>(
+                    (float *)scores->ptr, qi_p, wi_p, idx_k->ptr, nt, p0, m5_gpu::g_m5_d_pos0, idx_head_dim, top_k, stride);
         } else {
             const uint32_t bx = ((span + 255u) / 256u) < 64u ? ((span + 255u) / 256u) : 64u;
             const dim3 grid(bx ? bx : 1u, nt);
@@ -1915,11 +2113,14 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
     if (dec_off < 0) dec_off = getenv("DS4_M5_ATTN_DEC_OLD") != NULL;
     static float *dec_scr = NULL;
     static int32_t *dec_pos = NULL;
+    const bool q8 = m5_gpu::m5_kv_q8();
+    const bool fp8 = m5_gpu::m5_kv_fp8() || q8;
+    if (fp8 && (head_dim != 256u || (n_heads % n_kv_heads) != 0)) return 0;
     /* v2 scratch holds 2 * M5_ATTN_DEC_MAX floats per (token, head): T <= 2 only. */
     static int dec_v2_env = -1;
     if (dec_v2_env < 0) dec_v2_env = getenv("DS4_M5_ATTN_DEC_V2") != NULL;
-    const uint32_t dec_max_t = (m5_gpu::g_m5_exact && !dec_v2_env) ? 4u : 2u;
-    if (!use_old && !dec_off && sel && n_tokens <= dec_max_t && head_dim == 256u &&
+    const uint32_t dec_max_t = (m5_gpu::g_m5_exact && (!dec_v2_env || fp8)) ? 4u : 2u;
+    if ((!use_old || fp8) && !dec_off && sel && n_tokens <= dec_max_t && head_dim == 256u &&
         dsa_top_k <= M5_ATTN_DEC_MAX && n_heads <= 64u && (n_heads % n_kv_heads) == 0) {
         if (!dec_scr) {
             cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -1938,11 +2139,34 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
             static int dec_v2 = -1;
             if (dec_v2 < 0) dec_v2 = getenv("DS4_M5_ATTN_DEC_V2") != NULL;
             const dim3 g2(n_heads, n_tokens, head_dim / 32u);
-            if (!dec_v2) {
+            if (!dec_v2 || fp8) {
                 const dim3 g1(n_heads, n_tokens, 8u);
-                m5_gpu::attn_dec_scores3_kernel<<<g1, 256, 0, cuda_decode_stream()>>>(
-                    dec_scr, dec_pos, (const float *)q->ptr, kv_k->ptr, f16, (const int32_t *)sel->ptr,
-                    n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+                if (q8) {
+                    m5_gpu::attn_dec_scores3_kernel<int8_t><<<g1, 256, 0, cuda_decode_stream()>>>(
+                        dec_scr, dec_pos, (const float *)q->ptr, (const int8_t *)kv_k->ptr, (const int32_t *)sel->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+                    m5_gpu::attn_dec_accum3_kernel<int8_t><<<g2, 32, 0, cuda_decode_stream()>>>(
+                        (float *)out->ptr, dec_scr, dec_pos, (const int8_t *)kv_v->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k, (const int32_t *)sel->ptr);
+                    return m5_gpu::ok_launch("Mistral 5 attn_dec3_q8");
+                }
+                if (fp8) {
+                    m5_gpu::attn_dec_scores3_kernel<uint8_t><<<g1, 256, 0, cuda_decode_stream()>>>(
+                        dec_scr, dec_pos, (const float *)q->ptr, (const uint8_t *)kv_k->ptr, (const int32_t *)sel->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+                    m5_gpu::attn_dec_accum3_kernel<uint8_t><<<g2, 32, 0, cuda_decode_stream()>>>(
+                        (float *)out->ptr, dec_scr, dec_pos, (const uint8_t *)kv_v->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k, (const int32_t *)sel->ptr);
+                    return m5_gpu::ok_launch("Mistral 5 attn_dec3_fp8");
+                }
+                if (f16)
+                    m5_gpu::attn_dec_scores3_kernel<__half><<<g1, 256, 0, cuda_decode_stream()>>>(
+                        dec_scr, dec_pos, (const float *)q->ptr, (const __half *)kv_k->ptr, (const int32_t *)sel->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+                else
+                    m5_gpu::attn_dec_scores3_kernel<float><<<g1, 256, 0, cuda_decode_stream()>>>(
+                        dec_scr, dec_pos, (const float *)q->ptr, (const float *)kv_k->ptr, (const int32_t *)sel->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
                 if (f16)
                     m5_gpu::attn_dec_accum3_kernel<__half><<<g2, 32, 0, cuda_decode_stream()>>>(
                         (float *)out->ptr, dec_scr, dec_pos, (const __half *)kv_v->ptr,
@@ -1966,6 +2190,20 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
                     n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k, (const int32_t *)sel->ptr);
             return m5_gpu::ok_launch("Mistral 5 attn_dec");
         }
+    }
+    if (q8) {
+        m5_gpu::attn_mqa_fast_kernel<int8_t><<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)q->ptr, (const int8_t *)kv_k->ptr, (const int8_t *)kv_v->ptr,
+            sel ? (const int32_t *)sel->ptr : NULL,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+        return m5_gpu::ok_launch("Mistral 5 attn_mqa_fast_q8");
+    }
+    if (fp8) {
+        m5_gpu::attn_mqa_fast_kernel<uint8_t><<<grid, 256, 0, cuda_decode_stream()>>>(
+            (float *)out->ptr, (const float *)q->ptr, (const uint8_t *)kv_k->ptr, (const uint8_t *)kv_v->ptr,
+            sel ? (const int32_t *)sel->ptr : NULL,
+            n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+        return m5_gpu::ok_launch("Mistral 5 attn_mqa_fast_fp8");
     }
     if (m5_gpu::m5_kv_f16()) {
         if (head_dim != 256u || (n_heads % n_kv_heads) != 0) return 0;
