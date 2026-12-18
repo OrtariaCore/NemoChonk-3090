@@ -976,8 +976,18 @@ static void ds4q_write_q3_k_block_weighted(const float *x, uint8_t *y, const flo
  *   opt_mode == 2: mild weight blend w = qw * (sigma2 + x^2)^0.25
  *   opt_mode == 3: llama.cpp blend w = qw * sqrt(sigma2 + x^2)
  */
+static inline int ds4q_clamped_nearest_int(float fval, int lo, int hi) {
+    if (!isfinite(fval)) return 0;
+    if (fval <= (float)lo) return lo;
+    if (fval >= (float)hi) return hi;
+    int l = ds4q_nearest_int(fval);
+    if (l < lo) l = lo;
+    if (l > hi) l = hi;
+    return l;
+}
+
 static inline float ds4q_q3k_sub_err(const float *x, const float *w, float d) {
-    if (d == 0.0f) {
+    if (!isfinite(d) || d == 0.0f) {
         float err = 0.0f;
         for (int i = 0; i < 16; i++) err += w[i] * x[i] * x[i];
         return err;
@@ -985,9 +995,7 @@ static inline float ds4q_q3k_sub_err(const float *x, const float *w, float d) {
     const float id = 1.0f / d;
     float err = 0.0f;
     for (int i = 0; i < 16; i++) {
-        int l = ds4q_nearest_int(x[i] * id);
-        if (l < -4) l = -4;
-        if (l > 3) l = 3;
+        const int l = ds4q_clamped_nearest_int(x[i] * id, -4, 3);
         const float diff = x[i] - d * (float)l;
         err += w[i] * diff * diff;
     }
@@ -1029,16 +1037,14 @@ static float ds4q_q3k_best_sub_scale(const float *x, const float *w, float *out_
             const float inv_d = (sgn == 0 ? 1.0f : -1.0f) / d0;
             float sum_wxq = 0.0f, sum_wq2 = 0.0f;
             for (int i = 0; i < 16; i++) {
-                int l = ds4q_nearest_int(x[i] * inv_d);
-                if (l < -4) l = -4;
-                if (l > 3) l = 3;
+                const int l = ds4q_clamped_nearest_int(x[i] * inv_d, -4, 3);
                 const float wi = w[i];
                 sum_wxq += wi * x[i] * (float)l;
                 sum_wq2 += wi * (float)(l * l);
             }
             if (sum_wq2 > 0.0f) {
                 const float sc = (sum_wxq * sum_wxq) / sum_wq2;
-                if (sc > best_score) {
+                if (isfinite(sc) && sc > best_score) {
                     best_score = sc;
                     best_scale = sum_wxq / sum_wq2;
                     best_wq2 = sum_wq2;
@@ -1048,20 +1054,18 @@ static float ds4q_q3k_best_sub_scale(const float *x, const float *w, float *out_
     }
 
     /* 2 Lloyd-Max refinement steps on the winning scale */
-    for (int it = 0; it < 2 && fabsf(best_scale) > DS4Q_GROUP_MAX_EPS; it++) {
+    for (int it = 0; it < 2 && isfinite(best_scale) && fabsf(best_scale) > DS4Q_GROUP_MAX_EPS; it++) {
         const float inv_d = 1.0f / best_scale;
         float sum_wxq = 0.0f, sum_wq2 = 0.0f;
         for (int i = 0; i < 16; i++) {
-            int l = ds4q_nearest_int(x[i] * inv_d);
-            if (l < -4) l = -4;
-            if (l > 3) l = 3;
+            const int l = ds4q_clamped_nearest_int(x[i] * inv_d, -4, 3);
             const float wi = w[i];
             sum_wxq += wi * x[i] * (float)l;
             sum_wq2 += wi * (float)(l * l);
         }
         if (sum_wq2 <= 0.0f) break;
         const float sc = (sum_wxq * sum_wxq) / sum_wq2;
-        if (sc > best_score * (1.0f + 1e-6f)) {
+        if (isfinite(sc) && sc > best_score * (1.0f + 1e-6f)) {
             best_score = sc;
             best_scale = sum_wxq / sum_wq2;
             best_wq2 = sum_wq2;
@@ -1070,18 +1074,15 @@ static float ds4q_q3k_best_sub_scale(const float *x, const float *w, float *out_
         }
     }
 
-    *out_wq2 = best_wq2;
-    return best_scale;
+    *out_wq2 = isfinite(best_wq2) ? best_wq2 : 0.0f;
+    return isfinite(best_scale) ? best_scale : 0.0f;
 }
 
 static inline int ds4q_q3k_best_sub_int_scale(const float *x, const float *w, float d_all,
                                               float target_scale, int rad, float *out_err) {
     int s0 = 0;
-    if (fabsf(d_all) > DS4Q_GROUP_MAX_EPS) {
-        float fs = target_scale / d_all;
-        if (fs > 31.0f) fs = 31.0f;
-        if (fs < -32.0f) fs = -32.0f;
-        s0 = ds4q_nearest_int(fs);
+    if (isfinite(d_all) && fabsf(d_all) > DS4Q_GROUP_MAX_EPS && isfinite(target_scale)) {
+        s0 = ds4q_clamped_nearest_int(target_scale / d_all, -32, 31);
     }
     int best_s = s0;
     float best_e = ds4q_q3k_sub_err(x, w, d_all * (float)s0);
@@ -1114,19 +1115,28 @@ static void ds4q_write_q3_k_block_opt(const float *x, uint8_t *y, const float *q
     int8_t Ls_init[16];
 
     float sumx2 = 0.0f;
-    for (int i = 0; i < QK_K; i++) sumx2 += x[i] * x[i];
-    if (sumx2 <= 0.0f) {
+    for (int i = 0; i < QK_K; i++) {
+        if (!isfinite(x[i])) {
+            memset(y, 0, 110);
+            return;
+        }
+        sumx2 += x[i] * x[i];
+    }
+    if (!isfinite(sumx2) || sumx2 <= 0.0f) {
         memset(y, 0, 110);
         return;
     }
     const float sigma2 = 2.0f * sumx2 / (float)QK_K;
     if (quant_weights) {
-        if (opt_mode == 1) {
-            memcpy(w, quant_weights, QK_K * sizeof(float));
-        } else if (opt_mode == 2) {
-            for (int i = 0; i < QK_K; i++) w[i] = quant_weights[i] * sqrtf(sqrtf(sigma2 + x[i] * x[i]));
-        } else {
-            for (int i = 0; i < QK_K; i++) w[i] = quant_weights[i] * sqrtf(sigma2 + x[i] * x[i]);
+        for (int i = 0; i < QK_K; i++) {
+            const float qwi = (isfinite(quant_weights[i]) && quant_weights[i] > 0.0f) ? quant_weights[i] : 0.0f;
+            if (opt_mode == 1) {
+                w[i] = qwi;
+            } else if (opt_mode == 2) {
+                w[i] = qwi * sqrtf(sqrtf(sigma2 + x[i] * x[i]));
+            } else {
+                w[i] = qwi * sqrtf(sigma2 + x[i] * x[i]);
+            }
         }
     } else {
         for (int i = 0; i < QK_K; i++) w[i] = x[i] * x[i] + 1e-12f;
@@ -1138,7 +1148,7 @@ static void ds4q_write_q3_k_block_opt(const float *x, uint8_t *y, const float *q
 
     /* Initial super-scale via exact second-order weighted scale quantizer */
     const float d_init = ds4q_make_qx_quants(16, 32, deltas, Ls_init, sw);
-    if (fabsf(d_init) < DS4Q_GROUP_MAX_EPS) {
+    if (!isfinite(d_init) || fabsf(d_init) < DS4Q_GROUP_MAX_EPS) {
         memset(y, 0, 110);
         return;
     }
@@ -1183,9 +1193,7 @@ static void ds4q_write_q3_k_block_opt(const float *x, uint8_t *y, const float *q
             const float *wj = w + 16 * j;
             double s_wxq = 0.0, s_wq2 = 0.0;
             for (int i = 0; i < 16; i++) {
-                int l = ds4q_nearest_int(xj[i] * idj);
-                if (l < -4) l = -4;
-                if (l > 3) l = 3;
+                const int l = ds4q_clamped_nearest_int(xj[i] * idj, -4, 3);
                 const double wi = (double)wj[i];
                 s_wxq += wi * (double)xj[i] * (double)l;
                 s_wq2 += wi * (double)(l * l);
@@ -1224,14 +1232,12 @@ static void ds4q_write_q3_k_block_opt(const float *x, uint8_t *y, const float *q
     const float d_all = ds4q_f16_to_f32(best_hd);
     for (int j = 0; j < 16; j++) {
         const float dj = d_all * (float)best_s[j];
-        if (dj == 0.0f) {
+        if (dj == 0.0f || !isfinite(dj)) {
             for (int i = 0; i < 16; i++) L[16 * j + i] = 4;
         } else {
             const float idj = 1.0f / dj;
             for (int i = 0; i < 16; i++) {
-                int l = ds4q_nearest_int(x[16 * j + i] * idj);
-                if (l < -4) l = -4;
-                if (l > 3) l = 3;
+                const int l = ds4q_clamped_nearest_int(x[16 * j + i] * idj, -4, 3);
                 L[16 * j + i] = (int8_t)(l + 4);
             }
         }
@@ -1256,6 +1262,14 @@ static void ds4q_write_q3_k_block_opt(const float *x, uint8_t *y, const float *q
     }
 }
 
+static int g_ds4q_q3k_weighted_mode = 0;
+static pthread_once_t g_ds4q_q3k_mode_once = PTHREAD_ONCE_INIT;
+
+static void ds4q_q3k_mode_init_once(void) {
+    const char *s = getenv("DS4Q_Q3K_MODE");
+    g_ds4q_q3k_weighted_mode = (s && !strcmp(s, "w2")) ? 1 : 0;
+}
+
 static int ds4q_q3k_opt_mode(void) {
     const char *s = getenv("DS4Q_Q3K_OPT");
     if (!s || !s[0]) return 0;
@@ -1263,12 +1277,8 @@ static int ds4q_q3k_opt_mode(void) {
 }
 
 static int ds4q_q3k_weighted_mode(void) {
-    static int mode = -1;
-    if (mode < 0) {
-        const char *s = getenv("DS4Q_Q3K_MODE");
-        mode = (s && !strcmp(s, "w2")) ? 1 : 0;
-    }
-    return mode;
+    pthread_once(&g_ds4q_q3k_mode_once, ds4q_q3k_mode_init_once);
+    return g_ds4q_q3k_weighted_mode;
 }
 
 static size_t ds4q_quantize_q3_k(const float *src, void *dst, int64_t start,
@@ -1909,10 +1919,11 @@ typedef struct {
     size_t      dst_row_bytes;
     const float *imx;            /* optional [groups][ncols] importance (processed) */
     int64_t     imx_rows_per_group;
+    int         err;
 } ds4q_mt_task;
 
 static void *ds4q_mt_worker(void *arg) {
-    const ds4q_mt_task *t = (const ds4q_mt_task *)arg;
+    ds4q_mt_task *t = (ds4q_mt_task *)arg;
     const int64_t ncols = t->ncols;
     float *row_f32 = NULL;
     const bool need_f32 = !(t->src_fmt == 0 && t->dst_type == DS4Q_TYPE_F32) &&
@@ -1920,7 +1931,10 @@ static void *ds4q_mt_worker(void *arg) {
                           !(t->src_fmt == 2 && t->dst_type == DS4Q_TYPE_BF16);
     if (need_f32 && t->src_fmt != 0) {
         row_f32 = (float *)malloc((size_t)ncols * sizeof(float));
-        if (!row_f32) return NULL;
+        if (!row_f32) {
+            t->err = 1;
+            return NULL;
+        }
     }
     for (int64_t r = t->row_start; r < t->row_end; r++) {
         uint8_t *dst_row = t->dst + (size_t)r * t->dst_row_bytes;
@@ -2014,25 +2028,35 @@ static size_t ds4q_quantize_raw_mt_impl(ds4q_type dst_type, int src_fmt, const v
     const size_t row_bytes = ds4q_row_size(dst_type, ncols);
     if (row_bytes == 0) return 0;
     if (dst_type == DS4Q_TYPE_IQ2_XXS) ds4q_quantize_init(dst_type);
+    if (dst_type == DS4Q_TYPE_Q3_K) (void)ds4q_q3k_weighted_mode();
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 64) n_threads = 64;
     if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
     if (n_threads == 1 || nrows < 8) {
-        ds4q_mt_task task = { dst_type, src_fmt, src, (uint8_t *)dst, 0, nrows, ncols, row_bytes, imx, rows_per_group };
+        ds4q_mt_task task = { dst_type, src_fmt, src, (uint8_t *)dst, 0, nrows, ncols, row_bytes, imx, rows_per_group, 0 };
         ds4q_mt_worker(&task);
-        return (size_t)nrows * row_bytes;
+        return task.err ? 0 : (size_t)nrows * row_bytes;
     }
     pthread_t th[64];
     ds4q_mt_task tasks[64];
     const int64_t base = nrows / n_threads;
     const int64_t rem = nrows % n_threads;
     int64_t cur = 0;
+    int created = 0;
+    int failed = 0;
     for (int i = 0; i < n_threads; i++) {
         const int64_t cnt = base + (i < rem ? 1 : 0);
-        tasks[i] = (ds4q_mt_task){ dst_type, src_fmt, src, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes, imx, rows_per_group };
+        tasks[i] = (ds4q_mt_task){ dst_type, src_fmt, src, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes, imx, rows_per_group, 0 };
         cur += cnt;
-        pthread_create(&th[i], NULL, ds4q_mt_worker, &tasks[i]);
+        if (pthread_create(&th[i], NULL, ds4q_mt_worker, &tasks[i]) != 0) {
+            failed = 1;
+            break;
+        }
+        created++;
     }
-    for (int i = 0; i < n_threads; i++) pthread_join(th[i], NULL);
-    return (size_t)nrows * row_bytes;
+    for (int i = 0; i < created; i++) {
+        pthread_join(th[i], NULL);
+        if (tasks[i].err) failed = 1;
+    }
+    return failed ? 0 : (size_t)nrows * row_bytes;
 }

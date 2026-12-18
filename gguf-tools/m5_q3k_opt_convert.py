@@ -58,14 +58,22 @@ class GptqLib:
         ]
         lib.m5_gptq_quantize_uniform_mxfp4.restype = ctypes.c_int
 
+        lib.m5_gptq_get_last_Q.argtypes = [
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.m5_gptq_get_last_Q.restype = ctypes.c_int
+
         self.lib = lib
 
 
 def parse_acts_meta(acts_dir: str) -> tuple[dict, dict[int, int]]:
     """Returns (meta_kv, blk_il_to_slot)."""
-    meta = {}
-    blk_to_slot = {}
-    with open(os.path.join(acts_dir, "meta.txt"), "r", encoding="utf-8") as f:
+    meta_path = os.path.join(acts_dir, "meta.txt")
+    if not os.path.isfile(meta_path):
+        m5.fail(f"Missing activation metadata: {meta_path}")
+    meta: dict[str, int] = {}
+    blk_to_slot: dict[int, int] = {}
+    with open(meta_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -74,61 +82,268 @@ def parse_acts_meta(acts_dir: str) -> tuple[dict, dict[int, int]]:
                 k, v = line.split("=", 1)
                 meta[k] = int(v)
             elif line.startswith("layer "):
-                _, slot_s, il_s = line.split()
-                blk_to_slot[int(il_s)] = int(slot_s)
+                parts = line.split()
+                if len(parts) != 3:
+                    m5.fail(f"Malformed layer line in {meta_path}: {line!r}")
+                slot, il = int(parts[1]), int(parts[2])
+                if il in blk_to_slot:
+                    m5.fail(f"Duplicate blk {il} in {meta_path}")
+                blk_to_slot[il] = slot
     return meta, blk_to_slot
 
 
-def verify_q3k_bit_parity(gptq: GptqLib, store: m5.SafetensorsStore, acts_dir: str, blocks: list[dict], cfg: dict) -> None:
-    """Verify GPU Q3_K packer output decodes identically with CPU libds4quants.so."""
+def validate_acts_dir(
+    acts_dir: str,
+    blocks: list[dict],
+    cfg: dict,
+    min_total_tokens: int,
+    min_coverage: float,
+    allow_incomplete: bool = False,
+) -> tuple[dict, dict[int, int]]:
+    """Strict validation of activation calibration directory (28 layers/slots, dims, file sizes, tokens, coverage)."""
+    meta, blk_to_slot = parse_acts_meta(acts_dir)
+    required_keys = ("n_moe", "n_expert", "latent_dim", "top_k", "prompts", "tokens")
+    for k in required_keys:
+        if k not in meta:
+            m5.fail(f"Missing required key {k!r} in {acts_dir}/meta.txt")
+
+    expected_moe_blks = [b["blk"] for b in blocks if b["ffn"] == "E"]
+    LD = cfg["expert_latent_dim"]
+    NE = cfg["n_experts"]
+    TOPK = cfg["top_k"]
+
+    if meta["n_moe"] != len(expected_moe_blks):
+        m5.fail(f"n_moe mismatch: meta={meta['n_moe']} expected={len(expected_moe_blks)}")
+    if meta["n_expert"] != NE:
+        m5.fail(f"n_expert mismatch: meta={meta['n_expert']} expected={NE}")
+    if meta["latent_dim"] != LD:
+        m5.fail(f"latent_dim mismatch: meta={meta['latent_dim']} expected={LD}")
+    if meta["top_k"] != TOPK:
+        m5.fail(f"top_k mismatch: meta={meta['top_k']} expected={TOPK}")
+
+    if sorted(blk_to_slot.keys()) != sorted(expected_moe_blks):
+        missing = sorted(set(expected_moe_blks) - set(blk_to_slot.keys()))
+        extra = sorted(set(blk_to_slot.keys()) - set(expected_moe_blks))
+        m5.fail(f"MoE layer mapping mismatch: missing={missing} extra={extra}")
+    if sorted(blk_to_slot.values()) != list(range(len(expected_moe_blks))):
+        m5.fail(f"Slot indices not contiguous 0..{len(expected_moe_blks)-1}: {sorted(blk_to_slot.values())}")
+
+    tokens = meta["tokens"]
+    prompts = meta["prompts"]
+    if tokens <= 0 or prompts <= 0:
+        m5.fail(f"Invalid prompts={prompts} or tokens={tokens} in {acts_dir}/meta.txt")
+
+    if not allow_incomplete:
+        if meta.get("stopped_early", 0) != 0:
+            m5.fail(f"Calibration stopped early (stopped_early={meta.get('stopped_early')}, tokens={tokens})")
+        if tokens < min_total_tokens:
+            m5.fail(f"Insufficient calibration tokens: got {tokens}, required >= {min_total_tokens}")
+        exp_prompts = meta.get("expected_prompts")
+        max_tok = meta.get("max_tokens", 0)
+        if exp_prompts is not None:
+            hit_token_cap = (max_tok > 0 and tokens >= max_tok)
+            if not hit_token_cap and prompts != exp_prompts:
+                m5.fail(
+                    f"Calibration prompt count mismatch: processed {prompts} != expected {exp_prompts} "
+                    f"(and did not hit max_tokens={max_tok})"
+                )
+
+    rec_bytes = (LD + 2 * TOPK) * 2
+    expected_file_bytes = tokens * rec_bytes
+    for slot in range(len(expected_moe_blks)):
+        fpath = os.path.join(acts_dir, f"layer_{slot:02d}.bin")
+        if not os.path.isfile(fpath):
+            m5.fail(f"Missing activation file: {fpath}")
+        fsz = os.path.getsize(fpath)
+        if fsz != expected_file_bytes:
+            m5.fail(
+                f"File size mismatch for {fpath}: got {fsz} B, expected {expected_file_bytes} B "
+                f"(tokens={tokens} * rec_bytes={rec_bytes})"
+            )
+
+    # Check expert coverage from .counts file (fail loudly if missing or below min_coverage)
+    counts_candidates = [
+        p for p in (
+            os.path.join(acts_dir, "calib_350k.dat.counts"),
+            os.path.join(acts_dir, "calib.dat.counts"),
+        )
+        if os.path.isfile(p)
+    ]
+    if not counts_candidates:
+        # Also search any *.counts in acts_dir
+        counts_candidates = sorted(
+            os.path.join(acts_dir, fn) for fn in os.listdir(acts_dir) if fn.endswith(".counts")
+        )
+    if not counts_candidates:
+        m5.fail(f"Missing expert counts file (*.counts) in {acts_dir}")
+
+    counts_path = counts_candidates[0]
+    n_rows = 0
+    seen = 0
+    ge_min = 0
+    with open(counts_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) != 3:
+                m5.fail(f"Malformed line in {counts_path}: {line!r}")
+            cnt = int(parts[2])
+            n_rows += 1
+            if cnt > 0:
+                seen += 1
+            if cnt >= 8:
+                ge_min += 1
+    expected_rows = len(expected_moe_blks) * NE
+    if n_rows != expected_rows:
+        m5.fail(f"Counts file {counts_path} has {n_rows} entries, expected {expected_rows}")
+    cov = seen / expected_rows
+    if not allow_incomplete and cov < min_coverage:
+        m5.fail(f"Expert coverage too low: {seen}/{expected_rows} ({100*cov:.2f}%) < {100*min_coverage:.2f}%")
+    print(
+        f"[acts-check] OK: {len(expected_moe_blks)} layers, dims=({NE},{LD},k={TOPK}), "
+        f"prompts={prompts}, tokens={tokens}, coverage={seen}/{expected_rows} ({100*cov:.2f}%), "
+        f">=8: {ge_min}/{expected_rows} ({100*ge_min/expected_rows:.2f}%)",
+        flush=True,
+    )
+    return meta, blk_to_slot
+
+
+def verify_q3k_bit_parity(
+    gptq: GptqLib,
+    store: m5.SafetensorsStore,
+    acts_dir: str,
+    blocks: list[dict],
+    cfg: dict,
+    blk_to_slot: dict[int, int],
+) -> None:
+    """Exact CPU vs GPU dequantization parity for BOTH UP and DOWN across multiple experts
+    and modes (1=GPTQ, 2=GPTQ+CD+scale polish), plus 2-run byte-for-byte determinism check."""
+    import array
+    import math
+
     qlib = ctypes.CDLL(os.path.join(HERE, "libds4quants.so"))
     qlib.ds4q_dequantize_q3_k_row.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int64]
-    qlib.ds4q_dequantize_mxfp4_row.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int64]
-    qlib.ds4q_mxfp4_ocp_repack.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
-    qlib.ds4q_mxfp4_ocp_repack.restype = ctypes.c_size_t
 
-    LD, FE = cfg["expert_latent_dim"], cfg["expert_hidden_dim"]
-    b5 = [b for b in blocks if b["blk"] == 5][0]
-    lp = f"layers.{b5['layer_id']}"
-    up_p, _, _ = store.read_raw(f"{lp}.experts.0.w1.weight")
-    up_s, _, _ = store.read_raw(f"{lp}.experts.0.w1.weight_scale")
-    dn_p, _, _ = store.read_raw(f"{lp}.experts.0.w2.weight")
-    dn_s, _, _ = store.read_raw(f"{lp}.experts.0.w2.weight_scale")
+    LD, FE, NE, TOPK = cfg["expert_latent_dim"], cfg["expert_hidden_dim"], cfg["n_experts"], cfg["top_k"]
+    blk_to_lid = {b["blk"]: b["layer_id"] for b in blocks}
+    test_blks = [5, 21]
+    exp_bytes_up = FE * (LD // 256) * 110
+    exp_bytes_dn = LD * (FE // 256) * 110
+    nW = FE * LD
 
-    acts = gptq.lib.m5_acts_load(os.path.join(acts_dir, "layer_00.bin").encode(), LD, cfg["top_k"], cfg["n_experts"], 16384)
-    assert acts, "failed to load layer_00.bin"
+    gpu_q_up = (ctypes.c_float * nW)()
+    gpu_q_dn = (ctypes.c_float * nW)()
+    cpu_row_up = (ctypes.c_float * LD)()
+    cpu_row_dn = (ctypes.c_float * FE)()
 
-    up_q3k = bytearray(FE * (LD // 256) * 110)
-    dn_q3k = bytearray(LD * (FE // 256) * 110)
-    stats = (ctypes.c_double * 6)()
-    rc = gptq.lib.m5_gptq_process_layer_expert(
-        acts, 0, up_p, up_s, dn_p, dn_s, 0.2,
-        2, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, 2, 1, 0.0, cfg["sqrelu_clamp"], 8,
-        ctypes.cast((ctypes.c_char * len(up_q3k)).from_buffer(up_q3k), ctypes.c_void_p),
-        ctypes.cast((ctypes.c_char * len(dn_q3k)).from_buffer(dn_q3k), ctypes.c_void_p),
-        stats,
+    max_diff_up_all = 0.0
+    max_diff_dn_all = 0.0
+    checked_cases = 0
+
+    for il in test_blks:
+        slot = blk_to_slot[il]
+        lp = f"layers.{blk_to_lid[il]}"
+        acts = gptq.lib.m5_acts_load(
+            os.path.join(acts_dir, f"layer_{slot:02d}.bin").encode(), LD, TOPK, NE, 16384
+        )
+        assert acts, f"failed to load layer_{slot:02d}.bin"
+        # Pick 2 experts: one with many samples and one with moderate/few samples
+        counts = sorted((gptq.lib.m5_acts_expert_count(acts, e), e) for e in range(NE))
+        valid = [e for cnt, e in counts if cnt >= 20]
+        assert len(valid) >= 2, f"Not enough active experts in slot {slot}"
+        test_exps = [valid[len(valid) // 4], valid[-1]]
+
+        for e in test_exps:
+            up_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight")
+            up_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight_scale")
+            dn_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight")
+            dn_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight_scale")
+
+            for mode, cd_sw, pol in ((1, 0, 0), (2, 2, 1)):
+                up_q3k = bytearray(exp_bytes_up)
+                dn_q3k = bytearray(exp_bytes_dn)
+                stats1 = (ctypes.c_double * 6)()
+                rc = gptq.lib.m5_gptq_process_layer_expert(
+                    acts, e, up_p, up_s, dn_p, dn_s, 0.2,
+                    mode, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, cd_sw, pol, 0.0, cfg["sqrelu_clamp"], 8,
+                    ctypes.cast((ctypes.c_char * len(up_q3k)).from_buffer(up_q3k), ctypes.c_void_p),
+                    ctypes.cast((ctypes.c_char * len(dn_q3k)).from_buffer(dn_q3k), ctypes.c_void_p),
+                    stats1,
+                )
+                assert rc == 0, f"m5_gptq_process_layer_expert failed rc={rc}"
+
+                # Fetch exact GPU float matrices d_Q_up and d_Q_dn
+                assert gptq.lib.m5_gptq_get_last_Q(gpu_q_up, gpu_q_dn) == 0
+
+                # Exact CPU decode vs GPU d_Q_up across ALL FE=4096 rows (and check finiteness)
+                up_bytes = bytes(up_q3k)
+                row_b_up = (LD // 256) * 110
+                gpu_up_arr = array.array("f")
+                gpu_up_arr.frombytes(ctypes.string_at(gpu_q_up, nW * 4))
+                max_up = 0.0
+                for r in range(FE):
+                    qlib.ds4q_dequantize_q3_k_row(up_bytes[r * row_b_up : (r + 1) * row_b_up], cpu_row_up, LD)
+                    base = r * LD
+                    for c in range(LD):
+                        cv = cpu_row_up[c]
+                        gv = gpu_up_arr[base + c]
+                        if not (math.isfinite(cv) and math.isfinite(gv)):
+                            m5.fail(f"Non-finite value in UP blk.{il} exp.{e} mode={mode} r={r} c={c}")
+                        diff = abs(cv - gv)
+                        if diff > max_up:
+                            max_up = diff
+
+                # Exact CPU decode vs GPU d_Q_dn across ALL LD=768 rows
+                dn_bytes = bytes(dn_q3k)
+                row_b_dn = (FE // 256) * 110
+                gpu_dn_arr = array.array("f")
+                gpu_dn_arr.frombytes(ctypes.string_at(gpu_q_dn, nW * 4))
+                max_dn = 0.0
+                for r in range(LD):
+                    qlib.ds4q_dequantize_q3_k_row(dn_bytes[r * row_b_dn : (r + 1) * row_b_dn], cpu_row_dn, FE)
+                    base = r * FE
+                    for c in range(FE):
+                        cv = cpu_row_dn[c]
+                        gv = gpu_dn_arr[base + c]
+                        if not (math.isfinite(cv) and math.isfinite(gv)):
+                            m5.fail(f"Non-finite value in DOWN blk.{il} exp.{e} mode={mode} r={r} c={c}")
+                        diff = abs(cv - gv)
+                        if diff > max_dn:
+                            max_dn = diff
+
+                if max_up > 1e-6 or max_dn > 1e-6:
+                    m5.fail(
+                        f"CPU vs GPU Q3_K parity FAILED blk.{il} exp.{e} mode={mode}: "
+                        f"max_diff_up={max_up:.3e} max_diff_dn={max_dn:.3e}"
+                    )
+                max_diff_up_all = max(max_diff_up_all, max_up)
+                max_diff_dn_all = max(max_diff_dn_all, max_dn)
+
+                # Determinism check: run a 2nd time and verify byte-exact equality!
+                up_q3k_2 = bytearray(exp_bytes_up)
+                dn_q3k_2 = bytearray(exp_bytes_dn)
+                stats2 = (ctypes.c_double * 6)()
+                rc2 = gptq.lib.m5_gptq_process_layer_expert(
+                    acts, e, up_p, up_s, dn_p, dn_s, 0.2,
+                    mode, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, cd_sw, pol, 0.0, cfg["sqrelu_clamp"], 8,
+                    ctypes.cast((ctypes.c_char * len(up_q3k_2)).from_buffer(up_q3k_2), ctypes.c_void_p),
+                    ctypes.cast((ctypes.c_char * len(dn_q3k_2)).from_buffer(dn_q3k_2), ctypes.c_void_p),
+                    stats2,
+                )
+                assert rc2 == 0, f"determinism run 2 failed rc={rc2}"
+                if up_q3k != up_q3k_2 or dn_q3k != dn_q3k_2:
+                    m5.fail(f"NON-DETERMINISM detected blk.{il} exp.{e} mode={mode}!")
+                checked_cases += 1
+        gptq.lib.m5_acts_free(acts)
+
+    print(
+        f"[self-test] PASS: {checked_cases} (layer,expert,mode) cases verified — "
+        f"CPU vs GPU exact parity max_abs_diff UP={max_diff_up_all:.3e} DOWN={max_diff_dn_all:.3e}, "
+        f"2-run byte-exact determinism OK!",
+        flush=True,
     )
-    assert rc == 0, f"m5_gptq_process_layer_expert failed rc={rc}"
-    gptq.lib.m5_acts_free(acts)
-
-    # Decode first 16 rows of UP and DOWN via CPU libds4quants.so and check against MXFP4 ref
-    up_mx = bytearray(FE * (LD // 32) * 17)
-    qlib.ds4q_mxfp4_ocp_repack(up_p, up_s, (ctypes.c_char * len(up_mx)).from_buffer(up_mx), FE, LD)
-    up_qbytes = bytes(up_q3k)
-    mx_row = (ctypes.c_float * LD)()
-    q3_row = (ctypes.c_float * LD)()
-    num = den = 0.0
-    for r in range(64):
-        qlib.ds4q_dequantize_mxfp4_row(bytes(up_mx[r*(LD//32)*17:(r+1)*(LD//32)*17]), mx_row, LD)
-        qlib.ds4q_dequantize_q3_k_row(up_qbytes[r*(LD//256)*110:(r+1)*(LD//256)*110], q3_row, LD)
-        for c in range(LD):
-            d = mx_row[c] - q3_row[c]
-            num += d * d
-            den += mx_row[c] * mx_row[c]
-    rel = num / den
-    print(f"[self-test] CPU decode of GPU Q3_K UP (64 rows): unweighted rel MSE = {rel:.5f} (finite & valid!)")
-    assert 0.001 < rel < 0.15, f"unexpected rel MSE {rel} - Q3_K packing bug!"
-    print(f"[self-test] Held-out val e2e rel MSE (expert 0): {stats[4]/max(stats[5],1e-12):.6f}")
 
 
 def run_tune(args) -> None:
@@ -139,11 +354,18 @@ def run_tune(args) -> None:
     LD, FE, NE, TOPK = cfg["expert_latent_dim"], cfg["expert_hidden_dim"], cfg["n_experts"], cfg["top_k"]
     assert gptq.lib.m5_gptq_init(LD, FE, 4096) == 0
 
-    meta, blk_to_slot = parse_acts_meta(args.acts_dir)
+    meta, blk_to_slot = validate_acts_dir(
+        args.acts_dir, blocks, cfg, args.min_total_tokens, args.min_coverage,
+        allow_incomplete=args.allow_incomplete_acts,
+    )
     slot_to_blk = {v: k for k, v in blk_to_slot.items()}
     blk_to_lid = {b["blk"]: b["layer_id"] for b in blocks}
 
-    verify_q3k_bit_parity(gptq, store, args.acts_dir, blocks, cfg)
+    verify_q3k_bit_parity(gptq, store, args.acts_dir, blocks, cfg, blk_to_slot)
+    if args.self_test_only:
+        gptq.lib.m5_gptq_free()
+        store.close()
+        return
 
     # Sample 3 representative layers (early, mid, late) x 24 experts (mix of frequent & rare experts!)
     test_slots = [0, 13, 27]
@@ -232,7 +454,12 @@ def run_convert(args) -> None:
     LD, FE, NE, TOPK = cfg["expert_latent_dim"], cfg["expert_hidden_dim"], cfg["n_experts"], cfg["top_k"]
     assert gptq.lib.m5_gptq_init(LD, FE, 4096) == 0
 
-    meta, blk_to_slot = parse_acts_meta(args.acts_dir)
+    blocks = m5.parse_hybrid_pattern(cfg["hybrid_layer_pattern"])
+    meta, blk_to_slot = validate_acts_dir(
+        args.acts_dir, blocks, cfg, args.min_total_tokens, args.min_coverage,
+        allow_incomplete=args.allow_incomplete_acts,
+    )
+    verify_q3k_bit_parity(gptq, store, args.acts_dir, blocks, cfg, blk_to_slot)
     print(f"GPU Q3_K converter: mode={args.mode} damp=({args.damp_up},{args.damp_dn}) "
           f"shrink=({args.shrink_up},{args.shrink_dn}) w_up={args.weight_up} qup_hdn={args.qup_hdn} "
           f"dyn={args.dyn_subscale} schur={args.schur_w} cd={args.cd_sweeps} pol={args.polish} "
@@ -241,7 +468,6 @@ def run_convert(args) -> None:
 
     tekken_path = os.path.join(args.src, "tekken.json")
     tokens, num_special = m5.load_tekken_tokens(tekken_path, cfg["vocab_size"])
-    blocks = m5.parse_hybrid_pattern(cfg["hybrid_layer_pattern"])
     has_real_mtp = store.has("mtp_linear.weight") and store.has("mtp_layers.0.ffn_norm.weight")
     if has_real_mtp:
         cfg["n_nextn_predict"] = 1
@@ -403,7 +629,9 @@ def run_convert(args) -> None:
             up_base = ctypes.addressof(up_buf)
             dn_base = ctypes.addressof(dn_buf)
 
-            if _il is not None and _il in blk_to_slot:
+            if _il is not None:
+                if _il not in blk_to_slot:
+                    m5.fail(f"FATAL: routed MoE layer blk.{_il} missing from calibration metadata!")
                 slot = blk_to_slot[_il]
                 act_path = os.path.join(args.acts_dir, f"layer_{slot:02d}.bin").encode()
                 acts = gptq.lib.m5_acts_load(act_path, LD, TOPK, NE, args.max_tok_per_exp)
@@ -479,9 +707,10 @@ def main():
     ap.add_argument("--acts-dir", default="/home/leandro/models/nemochonk-ds4/work/q3plus/acts")
     ap.add_argument("--out", default=None)
     ap.add_argument("--tune", action="store_true")
+    ap.add_argument("--self-test-only", action="store_true")
     ap.add_argument("--tune-experts", type=int, default=24)
     ap.add_argument("--threads", type=int, default=10)
-    ap.add_argument("--mode", type=int, default=2)
+    ap.add_argument("--mode", type=int, default=1)
     ap.add_argument("--damp-up", type=float, default=0.01)
     ap.add_argument("--damp-dn", type=float, default=0.01)
     ap.add_argument("--shrink-up", type=float, default=0.25)
@@ -495,8 +724,11 @@ def main():
     ap.add_argument("--gptaq-alpha", type=float, default=0.0)
     ap.add_argument("--min-samples", type=int, default=8)
     ap.add_argument("--max-tok-per-exp", type=int, default=32768)
+    ap.add_argument("--min-total-tokens", type=int, default=350000)
+    ap.add_argument("--min-coverage", type=float, default=0.99)
+    ap.add_argument("--allow-incomplete-acts", action="store_true")
     args = ap.parse_args()
-    if args.tune:
+    if args.tune or args.self_test_only:
         run_tune(args)
     else:
         if not args.out:

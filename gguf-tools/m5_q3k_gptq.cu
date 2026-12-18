@@ -60,7 +60,20 @@ __device__ __forceinline__ int d_nearest_int(float fval) {
     return __float2int_rn(fval);
 }
 
+__device__ __forceinline__ int d_clamped_nearest_int(float fval, int lo, int hi) {
+    if (!isfinite(fval)) return 0;
+    if (fval <= (float)lo) return lo;
+    if (fval >= (float)hi) return hi;
+    int v = __float2int_rn(fval);
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return v;
+}
+
 __device__ __forceinline__ uint16_t d_f32_to_f16_bits(float f) {
+    if (!isfinite(f)) return 0;
+    if (f > 65504.0f) f = 65504.0f;
+    if (f < -65504.0f) f = -65504.0f;
     __half h = __float2half_rn(f);
     return *reinterpret_cast<uint16_t *>(&h);
 }
@@ -114,8 +127,12 @@ __global__ void k_gather_x(
     const int t = idx / LD;
     __half h = *reinterpret_cast<const __half *>(&lat_fp16[idx]);
     float v = __half2float(h);
-    if (apply_w) v *= w_route[t];
-    X_out[idx] = v;
+    if (!isfinite(v)) v = 0.0f;
+    if (apply_w) {
+        float w = w_route[t];
+        v = isfinite(w) ? (v * w) : 0.0f;
+    }
+    X_out[idx] = isfinite(v) ? v : 0.0f;
 }
 
 /* ---- Clamped Squared ReLU + router weight: H[t, j] = w_route[t] * max(0, clamp*tanh(Z/clamp))^2 ---- */
@@ -128,11 +145,21 @@ __global__ void k_sqrelu_weighted(
     if (idx >= tot) return;
     const int t = idx / FE;
     float v = Z[idx];
-    if (v <= 0.0f) {
+    float w = w_route[t];
+    if (!isfinite(v) || !isfinite(w) || v <= 0.0f) {
         Z[idx] = 0.0f;
     } else {
         if (clamp_scale > 0.0f) v = clamp_scale * tanhf(v / clamp_scale);
-        Z[idx] = w_route[t] * (v * v);
+        float out = w * (v * v);
+        Z[idx] = isfinite(out) ? out : 0.0f;
+    }
+}
+
+/* ---- Count non-finite elements in a float array ---- */
+__global__ void k_count_nonfinite(const float *A, int *out_cnt, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !isfinite(A[i])) {
+        atomicAdd(out_cnt, 1);
     }
 }
 
@@ -181,6 +208,7 @@ __global__ void k_regularize_hessian(
     const int r = idx / K;
     const int c = idx % K;
     float v = H[idx] * inv_N;
+    if (!isfinite(v)) v = 0.0f;
     if (r == c) {
         if (v < 0.0f) v = 0.0f;
         float vr = v + damp_val;
@@ -218,7 +246,7 @@ __global__ void k_extract_inv_u2(const float *U, float *w_out, int K) {
 /* ---- Q3_K Optimal Scale Helpers (device) ---- */
 
 __device__ __forceinline__ float d_q3k_sub_err(const float *x, const float *w, float d) {
-    if (d == 0.0f) {
+    if (!isfinite(d) || d == 0.0f) {
         float err = 0.0f;
         #pragma unroll
         for (int i = 0; i < 16; i++) err += w[i] * x[i] * x[i];
@@ -228,9 +256,7 @@ __device__ __forceinline__ float d_q3k_sub_err(const float *x, const float *w, f
     float err = 0.0f;
     #pragma unroll
     for (int i = 0; i < 16; i++) {
-        int l = d_nearest_int(x[i] * id);
-        if (l < -4) l = -4;
-        if (l > 3) l = 3;
+        int l = d_clamped_nearest_int(x[i] * id, -4, 3);
         float diff = x[i] - d * (float)l;
         err += w[i] * diff * diff;
     }
@@ -269,16 +295,14 @@ __device__ float d_q3k_best_sub_scale(const float *x, const float *w, float *out
             float sum_wxq = 0.0f, sum_wq2 = 0.0f;
             #pragma unroll
             for (int i = 0; i < 16; i++) {
-                int l = d_nearest_int(x[i] * inv_d);
-                if (l < -4) l = -4;
-                if (l > 3) l = 3;
+                int l = d_clamped_nearest_int(x[i] * inv_d, -4, 3);
                 float wi = w[i];
                 sum_wxq += wi * x[i] * (float)l;
                 sum_wq2 += wi * (float)(l * l);
             }
             if (sum_wq2 > 0.0f) {
                 float sc = (sum_wxq * sum_wxq) / sum_wq2;
-                if (sc > best_score) {
+                if (isfinite(sc) && sc > best_score) {
                     best_score = sc;
                     best_scale = sum_wxq / sum_wq2;
                     best_wq2 = sum_wq2;
@@ -286,38 +310,33 @@ __device__ float d_q3k_best_sub_scale(const float *x, const float *w, float *out
             }
         }
     }
-    for (int it = 0; it < 2 && fabsf(best_scale) > 1e-15f; it++) {
+    for (int it = 0; it < 2 && isfinite(best_scale) && fabsf(best_scale) > 1e-15f; it++) {
         float inv_d = 1.0f / best_scale;
         float sum_wxq = 0.0f, sum_wq2 = 0.0f;
         #pragma unroll
         for (int i = 0; i < 16; i++) {
-            int l = d_nearest_int(x[i] * inv_d);
-            if (l < -4) l = -4;
-            if (l > 3) l = 3;
+            int l = d_clamped_nearest_int(x[i] * inv_d, -4, 3);
             float wi = w[i];
             sum_wxq += wi * x[i] * (float)l;
             sum_wq2 += wi * (float)(l * l);
         }
         if (sum_wq2 <= 0.0f) break;
         float sc = (sum_wxq * sum_wxq) / sum_wq2;
-        if (sc > best_score * (1.0f + 1e-6f)) {
+        if (isfinite(sc) && sc > best_score * (1.0f + 1e-6f)) {
             best_score = sc;
             best_scale = sum_wxq / sum_wq2;
             best_wq2 = sum_wq2;
         } else break;
     }
-    *out_wq2 = best_wq2;
-    return best_scale;
+    *out_wq2 = isfinite(best_wq2) ? best_wq2 : 0.0f;
+    return isfinite(best_scale) ? best_scale : 0.0f;
 }
 
 __device__ int d_q3k_best_sub_int_scale(const float *x, const float *w, float d_all,
                                         float target_scale, int rad, float *out_err) {
     int s0 = 0;
-    if (fabsf(d_all) > 1e-15f) {
-        float fs = target_scale / d_all;
-        if (fs > 31.0f) fs = 31.0f;
-        if (fs < -32.0f) fs = -32.0f;
-        s0 = d_nearest_int(fs);
+    if (isfinite(d_all) && fabsf(d_all) > 1e-15f && isfinite(target_scale)) {
+        s0 = d_clamped_nearest_int(target_scale / d_all, -32, 31);
     }
     int best_s = s0;
     float best_e = d_q3k_sub_err(x, w, d_all * (float)s0);
@@ -366,8 +385,7 @@ __device__ uint16_t d_q3k_find_block_scales(const float *x, const float *w, int8
     float iscale = -32.0f / max_d;
     float sumlx = 0.0f, suml2 = 0.0f;
     for (int j = 0; j < 16; j++) {
-        int l = d_nearest_int(iscale * deltas[j]);
-        if (l < -32) l = -32; if (l > 31) l = 31;
+        int l = d_clamped_nearest_int(iscale * deltas[j], -32, 31);
         sumlx += sw[j] * deltas[j] * (float)l;
         suml2 += sw[j] * (float)(l * l);
     }
@@ -378,8 +396,7 @@ __device__ uint16_t d_q3k_find_block_scales(const float *x, const float *w, int8
         float isc = -(32.0f + 0.1f * (float)is) / max_d;
         float slx = 0.0f, sl2 = 0.0f;
         for (int j = 0; j < 16; j++) {
-            int l = d_nearest_int(isc * deltas[j]);
-            if (l < -32) l = -32; if (l > 31) l = 31;
+            int l = d_clamped_nearest_int(isc * deltas[j], -32, 31);
             slx += sw[j] * deltas[j] * (float)l;
             sl2 += sw[j] * (float)(l * l);
         }
@@ -388,7 +405,7 @@ __device__ uint16_t d_q3k_find_block_scales(const float *x, const float *w, int8
             best_sc = d_init * slx;
         }
     }
-    if (fabsf(d_init) < 1e-15f) {
+    if (!isfinite(d_init) || fabsf(d_init) < 1e-15f) {
         for (int j = 0; j < 16; j++) out_s[j] = 0;
         return 0;
     }
@@ -431,8 +448,7 @@ __device__ uint16_t d_q3k_find_block_scales(const float *x, const float *w, int8
             float idj = 1.0f / (d_cur * (float)sj);
             double s_wxq = 0.0, s_wq2 = 0.0;
             for (int i = 0; i < 16; i++) {
-                int l = d_nearest_int(x[16 * j + i] * idj);
-                if (l < -4) l = -4; if (l > 3) l = 3;
+                int l = d_clamped_nearest_int(x[16 * j + i] * idj, -4, 3);
                 double wi = (double)w[16 * j + i];
                 s_wxq += wi * (double)x[16 * j + i] * (double)l;
                 s_wq2 += wi * (double)(l * l);
@@ -496,8 +512,7 @@ __global__ void k_q3k_diag_opt(
         } else {
             float idj = 1.0f / dj;
             for (int i = 0; i < 16; i++) {
-                int l = d_nearest_int(x[16 * j + i] * idj);
-                if (l < -4) l = -4; if (l > 3) l = 3;
+                int l = d_clamped_nearest_int(x[16 * j + i] * idj, -4, 3);
                 l_dst[16 * j + i] = (int8_t)l;
                 q_dst[16 * j + i] = dj * (float)l;
             }
@@ -560,10 +575,8 @@ __global__ void k_q3k_gptq_superblock(
             int c = c0 + i;
             float val = wloc[i];
             int l = 0;
-            if (dj != 0.0f) {
-                l = d_nearest_int(val * idj);
-                if (l < -4) l = -4;
-                if (l > 3) l = 3;
+            if (dj != 0.0f && isfinite(dj)) {
+                l = d_clamped_nearest_int(val * idj, -4, 3);
             }
             float q = dj * (float)l;
             l_dst[i] = (int8_t)l;
@@ -602,8 +615,11 @@ __global__ void k_q3k_full_hessian_cd(
         float    * __restrict__ Q_arr,      /* [R, K] */
         int R, int K, int n_sweeps, int polish_scales) {
     extern __shared__ float sh_G[]; /* size K floats */
-    __shared__ float sh_scalar;
-    __shared__ int   sh_changed;
+    __shared__ float  sh_scalar;
+    __shared__ int    sh_changed;
+    __shared__ float  sh_u[QK_K];
+    __shared__ double sh_num[QK_K];
+    __shared__ double sh_den[QK_K];
 
     const int r = blockIdx.x;
     if (r >= R) return;
@@ -612,7 +628,10 @@ __global__ void k_q3k_full_hessian_cd(
 
     /* Load initial G[r, 0..K-1] into shared memory */
     const float *Gr = G_init + (size_t)r * K;
-    for (int c = tid; c < K; c += blockDim.x) sh_G[c] = Gr[c];
+    for (int c = tid; c < K; c += blockDim.x) {
+        float v = Gr[c];
+        sh_G[c] = isfinite(v) ? v : 0.0f;
+    }
     __syncthreads();
 
     uint16_t *hdr = hd_arr + (size_t)r * NB;
@@ -631,22 +650,23 @@ __global__ void k_q3k_full_hessian_cd(
                 const float d_all = d_f16_bits_to_f32(hdr[b]);
                 const float dj = d_all * (float)sr[b * 16 + g];
                 float dq = 0.0f;
-                if (dj != 0.0f) {
+                if (dj != 0.0f && isfinite(dj)) {
                     const float hcc = H[(size_t)c * K + c];
                     const float gc = sh_G[c];
                     const float qc = Qr[c];
                     const int l_old = (int)lr[c];
-                    /* Optimal continuous target is qc + gc / hcc */
-                    int l_new = d_nearest_int((qc + gc / hcc) / dj);
-                    if (l_new < -4) l_new = -4;
-                    if (l_new > 3) l_new = 3;
-                    if (l_new != l_old) {
-                        float cand_dq = dj * (float)(l_new - l_old);
-                        /* Verify strict decrease: delta_L = -2*dq*gc + dq^2*hcc < 0 */
-                        if (cand_dq * (-2.0f * gc + cand_dq * hcc) < -1e-12f) {
-                            lr[c] = (int8_t)l_new;
-                            Qr[c] = dj * (float)l_new;
-                            dq = cand_dq;
+                    if (hcc > 1e-18f && isfinite(hcc) && isfinite(gc) && isfinite(qc)) {
+                        /* Optimal continuous target is qc + gc / hcc */
+                        int l_new = d_clamped_nearest_int((qc + gc / hcc) / dj, -4, 3);
+                        if (l_new != l_old) {
+                            float q_new = dj * (float)l_new;
+                            float cand_dq = q_new - qc;
+                            /* Verify strict decrease: delta_L = -2*dq*gc + dq^2*hcc < 0 */
+                            if (isfinite(cand_dq) && cand_dq * (-2.0f * gc + cand_dq * hcc) < -1e-12f) {
+                                lr[c] = (int8_t)l_new;
+                                Qr[c] = q_new;
+                                dq = cand_dq;
+                            }
                         }
                     }
                 }
@@ -659,8 +679,8 @@ __global__ void k_q3k_full_hessian_cd(
                 for (int j = tid; j < K; j += blockDim.x) {
                     sh_G[j] -= dq * Hrow[j];
                 }
-                __syncthreads();
             }
+            __syncthreads(); /* Unconditional barrier: prevents next-iter tid==0 overwrite race */
         }
 
         /* Optional: polish sub-scales s[b, g] and super-scales d_all[b] under exact full H! */
@@ -668,7 +688,7 @@ __global__ void k_q3k_full_hessian_cd(
             /* 1. Sub-scales s[b, g] in [-32, 31] */
             for (int b = 0; b < NB; b++) {
                 const float d_all = d_f16_bits_to_f32(hdr[b]);
-                if (d_all == 0.0f) continue;
+                if (!isfinite(d_all) || d_all == 0.0f) continue;
                 for (int g = 0; g < 16; g++) {
                     const int c0 = b * QK_K + g * 16;
                     if (tid == 0) {
@@ -687,11 +707,9 @@ __global__ void k_q3k_full_hessian_cd(
                             den += (double)v[k] * hv;
                         }
                         int ds = 0;
-                        if (den > 1e-18) {
+                        if (den > 1e-18 && isfinite(num) && isfinite(den)) {
                             int s_old = (int)sr[b * 16 + g];
-                            int s_new = s_old + d_nearest_int((float)(num / den));
-                            if (s_new < -32) s_new = -32;
-                            if (s_new > 31) s_new = 31;
+                            int s_new = d_clamped_nearest_int((float)s_old + (float)(num / den), -32, 31);
                             if (s_new != s_old) {
                                 double dsd = (double)(s_new - s_old);
                                 if (dsd * (-2.0 * num + dsd * den) < -1e-12) {
@@ -716,8 +734,8 @@ __global__ void k_q3k_full_hessian_cd(
                             }
                             sh_G[j] -= ((float)ds * d_all) * acc;
                         }
-                        __syncthreads();
                     }
+                    __syncthreads(); /* Unconditional barrier: protects sh_changed & sh_G */
                 }
             }
 
@@ -725,11 +743,8 @@ __global__ void k_q3k_full_hessian_cd(
             for (int b = 0; b < NB; b++) {
                 const int c0 = b * QK_K;
                 const float d_old = d_f16_bits_to_f32(hdr[b]);
-                if (d_old == 0.0f) continue;
+                if (!isfinite(d_old) || d_old == 0.0f) continue;
                 /* Compute u[i] = s[b, i/16] * l[c0+i] across 256 threads! */
-                __shared__ float sh_u[QK_K];
-                __shared__ double sh_num[QK_K];
-                __shared__ double sh_den[QK_K];
                 if (tid < QK_K) {
                     float ui = (float)sr[b * 16 + (tid >> 4)] * (float)lr[c0 + tid];
                     sh_u[tid] = ui;
@@ -757,12 +772,12 @@ __global__ void k_q3k_full_hessian_cd(
                     double num = sh_num[0];
                     double den = sh_den[0];
                     float dd = 0.0f;
-                    if (den > 1e-18) {
+                    if (den > 1e-18 && isfinite(num) && isfinite(den)) {
                         uint16_t hd_new = d_f32_to_f16_bits(d_old + (float)(num / den));
                         if (hd_new != hdr[b]) {
                             float d_new = d_f16_bits_to_f32(hd_new);
                             double ddd = (double)(d_new - d_old);
-                            if (ddd * (-2.0 * num + ddd * den) < -1e-12) {
+                            if (isfinite(d_new) && ddd * (-2.0 * num + ddd * den) < -1e-12) {
                                 hdr[b] = hd_new;
                                 dd = d_new - d_old;
                             }
@@ -773,7 +788,12 @@ __global__ void k_q3k_full_hessian_cd(
                 __syncthreads();
                 const float dd = sh_scalar;
                 if (dd != 0.0f) {
-                    if (tid < QK_K) Qr[c0 + tid] += dd * sh_u[tid];
+                    if (tid < QK_K) {
+                        /* Recompute Qr exactly as CPU ds4q_dequantize_q3_k_row: (d_all * s) * l */
+                        float d_new = d_f16_bits_to_f32(hdr[b]);
+                        float dj_new = d_new * (float)sr[b * 16 + (tid >> 4)];
+                        Qr[c0 + tid] = dj_new * (float)lr[c0 + tid];
+                    }
                     for (int j = tid; j < K; j += blockDim.x) {
                         float acc = 0.0f;
                         for (int m = 0; m < QK_K; m++) {
@@ -782,8 +802,8 @@ __global__ void k_q3k_full_hessian_cd(
                         }
                         sh_G[j] -= dd * acc;
                     }
-                    __syncthreads();
                 }
+                __syncthreads(); /* Unconditional barrier: protects sh_scalar, sh_u, sh_G */
             }
         }
     }
@@ -866,6 +886,7 @@ typedef struct {
     uint8_t  *d_mx_scales; /* max(FE*LD/32, LD*FE/32) */
     float    *d_W_up;      /* [FE, LD] original MXFP4 dequantized */
     float    *d_W_dn;      /* [LD, FE] original MXFP4 dequantized */
+    float    *d_W_dn_adj;  /* [LD, FE] GPTAQ adjusted DOWN target (dedicated, no aliasing!) */
     float    *d_W_work;    /* max(FE*LD, LD*FE) working copy for GPTQ */
     float    *d_Q_up;      /* [FE, LD] quantized UP */
     float    *d_Q_dn;      /* [LD, FE] quantized DOWN */
@@ -900,6 +921,10 @@ typedef struct {
 static m5_gptq_ctx *g_ctx = NULL;
 
 extern "C" int m5_gptq_init(int LD, int FE, int max_chunk_tok) {
+    if (LD <= 0 || FE <= 0 || max_chunk_tok <= 0 || (LD % QK_K) != 0 || (FE % QK_K) != 0) {
+        fprintf(stderr, "m5_gptq_init: invalid dims LD=%d FE=%d max_chunk_tok=%d\n", LD, FE, max_chunk_tok);
+        return -1;
+    }
     if (g_ctx) return 0;
     m5_gptq_ctx *c = (m5_gptq_ctx *)calloc(1, sizeof(m5_gptq_ctx));
     if (!c) return -1;
@@ -919,9 +944,10 @@ extern "C" int m5_gptq_init(int LD, int FE, int max_chunk_tok) {
 
     CUDA_CHECK(cudaMalloc(&c->d_mx_packed, nW / 2));
     CUDA_CHECK(cudaMalloc(&c->d_mx_scales, nW / 32));
-    CUDA_CHECK(cudaMalloc(&c->d_W_up,   nW * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&c->d_W_dn,   nW * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&c->d_W_work, nW * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_W_up,     nW * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_W_dn,     nW * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_W_dn_adj, nW * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_W_work,   nW * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c->d_Q_up,   nW * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c->d_Q_dn,   nW * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c->d_G,      nW * sizeof(float)));
@@ -961,7 +987,7 @@ extern "C" void m5_gptq_free(void) {
     if (!g_ctx) return;
     m5_gptq_ctx *c = g_ctx;
     cudaFree(c->d_mx_packed); cudaFree(c->d_mx_scales);
-    cudaFree(c->d_W_up); cudaFree(c->d_W_dn); cudaFree(c->d_W_work);
+    cudaFree(c->d_W_up); cudaFree(c->d_W_dn); cudaFree(c->d_W_dn_adj); cudaFree(c->d_W_work);
     cudaFree(c->d_Q_up); cudaFree(c->d_Q_dn); cudaFree(c->d_G); cudaFree(c->d_E_B);
     cudaFree(c->d_hd); cudaFree(c->d_s); cudaFree(c->d_l); cudaFree(c->d_q3k);
     cudaFree(c->d_H); cudaFree(c->d_Hinv); cudaFree(c->d_C_cross); cudaFree(c->d_diag);
@@ -1167,6 +1193,17 @@ extern "C" int m5_gptq_process_expert(
     k_dequant_ocp_mxfp4<<<((nW / 32) + 255) / 256, 256>>>(c->d_mx_packed, c->d_mx_scales, c->d_W_dn, LD, FE);
     CUDA_CHECK(cudaGetLastError());
 
+    /* Verify input weights are finite */
+    int h_nf = 0;
+    CUDA_CHECK(cudaMemset(c->d_dev_info, 0, sizeof(int)));
+    k_count_nonfinite<<<(nW + 255) / 256, 256>>>(c->d_W_up, c->d_dev_info, (int)nW);
+    k_count_nonfinite<<<(nW + 255) / 256, 256>>>(c->d_W_dn, c->d_dev_info, (int)nW);
+    CUDA_CHECK(cudaMemcpy(&h_nf, c->d_dev_info, sizeof(int), cudaMemcpyDeviceToHost));
+    if (h_nf != 0) {
+        fprintf(stderr, "m5_gptq_process_expert: non-finite weights detected (count=%d)\n", h_nf);
+        return -1;
+    }
+
     /* Fallback if insufficient calibration samples */
     if (N_train < min_samples) {
         /* Uniform diagonal importance = 1.0, optimal Q3_K */
@@ -1200,7 +1237,13 @@ extern "C" int m5_gptq_process_expert(
     CUBLAS_CHECK(cublasScopy(c->cublas, LD, d_H_tmp, LD + 1, c->d_diag, 1));
     CUDA_CHECK(cudaMemcpy(h_diag_up, c->d_diag, (size_t)LD * sizeof(float), cudaMemcpyDeviceToHost));
     double mean_d_up = 0.0;
-    for (int i = 0; i < LD; i++) mean_d_up += (h_diag_up[i] > 0.0f ? (double)h_diag_up[i] : 0.0);
+    for (int i = 0; i < LD; i++) {
+        if (!isfinite(h_diag_up[i])) {
+            fprintf(stderr, "m5_gptq_process_expert: non-finite H_up diag[%d]\n", i);
+            return -1;
+        }
+        mean_d_up += (h_diag_up[i] > 0.0f ? (double)h_diag_up[i] : 0.0);
+    }
     mean_d_up /= ((double)LD * (double)N_train);
     float damp_val_up = (float)(damp_up * mean_d_up);
     if (damp_val_up < 1e-12f) damp_val_up = 1e-12f;
@@ -1258,7 +1301,14 @@ extern "C" int m5_gptq_process_expert(
     CUBLAS_CHECK(cublasScopy(c->cublas, FE, c->d_H, FE + 1, c->d_diag, 1));
     CUDA_CHECK(cudaMemcpy(h_diag_dn, c->d_diag, (size_t)FE * sizeof(float), cudaMemcpyDeviceToHost));
     double mean_d_dn = 0.0;
-    for (int i = 0; i < FE; i++) mean_d_dn += (h_diag_dn[i] > 0.0f ? (double)h_diag_dn[i] : 0.0);
+    for (int i = 0; i < FE; i++) {
+        if (!isfinite(h_diag_dn[i])) {
+            free(h_diag_dn);
+            fprintf(stderr, "m5_gptq_process_expert: non-finite H_dn diag[%d]\n", i);
+            return -1;
+        }
+        mean_d_dn += (h_diag_dn[i] > 0.0f ? (double)h_diag_dn[i] : 0.0);
+    }
     free(h_diag_dn);
     mean_d_dn /= ((double)FE * (double)N_train);
     float damp_val_dn = (float)(damp_dn * mean_d_dn);
@@ -1294,9 +1344,9 @@ extern "C" int m5_gptq_process_expert(
              * So we only overwrite d_W_dn if val_stats_out == NULL, else copy to host or use d_W_work?
              * Wait: quantize_matrix_gpu uses d_W_work internally! So let's keep d_W_dn_target in d_H_fp (size max_chunk_tok*FE >= LD*FE)! */
             const float alpha_add = 1.0f;
-            CUDA_CHECK(cudaMemcpy(c->d_H_fp, c->d_W_dn, nW * sizeof(float), cudaMemcpyDeviceToDevice));
-            CUBLAS_CHECK(cublasSaxpy(c->cublas, (int)nW, &alpha_add, c->d_W_work, 1, c->d_H_fp, 1));
-            d_W_dn_target = c->d_H_fp;
+            CUDA_CHECK(cudaMemcpy(c->d_W_dn_adj, c->d_W_dn, nW * sizeof(float), cudaMemcpyDeviceToDevice));
+            CUBLAS_CHECK(cublasSaxpy(c->cublas, (int)nW, &alpha_add, c->d_W_work, 1, c->d_W_dn_adj, 1));
+            d_W_dn_target = c->d_W_dn_adj;
         }
         cublasSetMathMode(c->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
     }
@@ -1529,6 +1579,16 @@ extern "C" int m5_gptq_process_layer_expert(
         weight_up_by_router, use_q_up_for_h_dn, dynamic_subscale, use_schur_diag_w,
         cd_sweeps, polish_scales, gptaq_alpha, sqrelu_clamp, min_samples,
         h_q3k_up_out, h_q3k_dn_out, val_stats_out);
+}
+
+/* Copy last quantized GPU float matrices d_Q_up [FE, LD] and d_Q_dn [LD, FE] for exact CPU/GPU parity check */
+extern "C" int m5_gptq_get_last_Q(float *h_Q_up, float *h_Q_dn) {
+    m5_gptq_ctx *c = g_ctx;
+    if (!c) return -1;
+    const size_t nW = (size_t)c->FE * c->LD;
+    if (h_Q_up) CUDA_CHECK(cudaMemcpy(h_Q_up, c->d_Q_up, nW * sizeof(float), cudaMemcpyDeviceToHost));
+    if (h_Q_dn) CUDA_CHECK(cudaMemcpy(h_Q_dn, c->d_Q_dn, nW * sizeof(float), cudaMemcpyDeviceToHost));
+    return 0;
 }
 
 /* Quantize an expert with uniform importance (for MTP experts or fallback) */
