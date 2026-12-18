@@ -1154,6 +1154,164 @@ __global__ void __launch_bounds__(32) attn_dec_accum_kernel(float *out,
     out[((uint64_t)t * n_heads + h) * head_dim + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
 }
 
+/* 12d. v3 of 12c: scores over (head, token, 8 key slices) blocks; the
+ * accumulation blocks (head, token, 8 dim slices) redo the exact prefix max
+ * and the e_old/e_new factors themselves (cheap) and prefetch the factors of
+ * the next group of 16 keys in registers together with V. */
+__global__ void __launch_bounds__(256) attn_dec_scores3_kernel(float *scr, int32_t *scr_pos,
+        const float *q, const void *kv_k_v, int kv_f16, const int32_t *sel,
+        uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t n_heads, uint32_t n_kv_heads, uint32_t dsa_top_k) {
+    const uint32_t head_dim = 256u;
+    const uint32_t h = blockIdx.x, t = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
+    if (t >= T || h >= n_heads) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t kh = h / (n_heads / n_kv_heads);
+    const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const bool sparse = sel != NULL && seq_len > dsa_top_k;
+    const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
+    const float scale = rsqrtf((float)head_dim);
+    const int32_t *sel_t = sel ? (sel + (uint64_t)t * dsa_top_k) : NULL;
+    const uint32_t lo = blockIdx.z * (M5_ATTN_DEC_MAX / 8u);
+    const uint32_t hi = min(n_iter, lo + M5_ATTN_DEC_MAX / 8u);
+    if (lo >= hi) return;
+    const float *qt = q + ((uint64_t)t * n_heads + h) * head_dim;
+    float qv[8];
+#pragma unroll
+    for (int w = 0; w < 8; w++) qv[w] = qt[32 * w + lane];
+    const uint64_t kofs = (uint64_t)kh * head_dim;
+    float *sc = scr + ((uint64_t)t * n_heads + h) * M5_ATTN_DEC_MAX;
+    int32_t *ps = scr_pos + ((uint64_t)t * n_heads + h) * M5_ATTN_DEC_MAX;
+    for (uint32_t i = lo + warp; i < hi; i += 16u) {
+        const uint32_t ib = i + 8u;
+        int32_t pa = sparse ? sel_t[i] : (int32_t)i;
+        if (pa < 0 || (uint32_t)pa >= seq_len) pa = -1;
+        int32_t pb = -1;
+        if (ib < hi) { pb = sparse ? sel_t[ib] : (int32_t)ib; if (pb < 0 || (uint32_t)pb >= seq_len) pb = -1; }
+        float p[8], r8[8];
+#pragma unroll
+        for (int w = 0; w < 8; w++) { p[w] = 0.0f; r8[w] = 0.0f; }
+        if (kv_f16) {
+            const __half *kb = (const __half *)kv_k_v + kofs;
+            if (pa >= 0) {
+#pragma unroll
+                for (int w = 0; w < 8; w++) p[w] = qv[w] * __half2float(kb[(uint64_t)pa * kv_dim + 32 * w + lane]);
+            }
+            if (pb >= 0) {
+#pragma unroll
+                for (int w = 0; w < 8; w++) r8[w] = qv[w] * __half2float(kb[(uint64_t)pb * kv_dim + 32 * w + lane]);
+            }
+        } else {
+            const float *kb = (const float *)kv_k_v + kofs;
+            if (pa >= 0) {
+#pragma unroll
+                for (int w = 0; w < 8; w++) p[w] = qv[w] * kb[(uint64_t)pa * kv_dim + 32 * w + lane];
+            }
+            if (pb >= 0) {
+#pragma unroll
+                for (int w = 0; w < 8; w++) r8[w] = qv[w] * kb[(uint64_t)pb * kv_dim + 32 * w + lane];
+            }
+        }
+#pragma unroll
+        for (int dd = 16; dd; dd >>= 1) {
+#pragma unroll
+            for (int w = 0; w < 8; w++) {
+                p[w] += __shfl_xor_sync(0xffffffffu, p[w], dd);
+                r8[w] += __shfl_xor_sync(0xffffffffu, r8[w], dd);
+            }
+        }
+        float ra = 0.0f, rb = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; w++) { ra += p[w]; rb += r8[w]; }
+        if (lane == 0) {
+            sc[i] = pa >= 0 ? ra * scale : 0.0f; ps[i] = pa;
+            if (ib < hi) { sc[ib] = pb >= 0 ? rb * scale : 0.0f; ps[ib] = pb; }
+        }
+    }
+}
+
+template<typename KVT>
+__global__ void __launch_bounds__(32) attn_dec_accum3_kernel(float *out,
+        const float *scr, const int32_t *scr_pos, const KVT *kv_v,
+        uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t n_heads, uint32_t n_kv_heads, uint32_t dsa_top_k, const int32_t *sel) {
+    const uint32_t head_dim = 256u;
+    const uint32_t h = blockIdx.x, t = blockIdx.y;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t d = blockIdx.z * 32u + lane;
+    if (t >= T || h >= n_heads) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t kh = h / (n_heads / n_kv_heads);
+    const uint32_t kv_dim = n_kv_heads * head_dim;
+    const uint32_t seq_len = pos0 + t + 1u;
+    const bool sparse = sel != NULL && seq_len > dsa_top_k;
+    const uint32_t n_iter = sparse ? dsa_top_k : seq_len;
+    const float *sc = scr + ((uint64_t)t * n_heads + h) * M5_ATTN_DEC_MAX;
+    const int32_t *ps = scr_pos + ((uint64_t)t * n_heads + h) * M5_ATTN_DEC_MAX;
+    __shared__ float s_eo[M5_ATTN_DEC_MAX], s_en[M5_ATTN_DEC_MAX];
+    __shared__ int32_t s_ps[M5_ATTN_DEC_MAX];
+    for (uint32_t i = lane; i < n_iter; i += 32u) { s_ps[i] = ps[i]; s_en[i] = sc[i]; }
+    __syncwarp();
+    /* exact prefix max: lane owns the contiguous keys [lane*per, lane*per+per) */
+    const uint32_t per = (n_iter + 31u) / 32u;
+    const uint32_t a0 = min(n_iter, lane * per), a1 = min(n_iter, a0 + per);
+    float lm = -INFINITY;
+    for (uint32_t i = a0; i < a1; i++) if (s_ps[i] >= 0) lm = fmaxf(lm, s_en[i]);
+    float incl = lm;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const float y = __shfl_up_sync(0xffffffffu, incl, o);
+        if ((int)lane >= o) incl = fmaxf(incl, y);
+    }
+    float ex = __shfl_up_sync(0xffffffffu, incl, 1);
+    float m_run = lane ? fmaxf(-3.4e38f, ex) : -3.4e38f;
+    for (uint32_t i = a0; i < a1; i++) {
+        if (s_ps[i] >= 0) {
+            const float s = s_en[i];
+            const float m_new = fmaxf(m_run, s);
+            s_eo[i] = expf(m_run - m_new); s_en[i] = expf(s - m_new); m_run = m_new;
+        } else { s_eo[i] = 1.0f; s_en[i] = 0.0f; }
+    }
+    __syncwarp();
+    const KVT *vbase = kv_v + (uint64_t)kh * head_dim + d;
+    float l_run = 0.0f, acc = 0.0f;
+    float vv[32];
+#pragma unroll
+    for (uint32_t u = 0; u < 32u; u++) {
+        const int32_t p0 = u < n_iter ? s_ps[u] : -1;
+        vv[u] = p0 >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)p0 * kv_dim) : 0.0f;
+    }
+    for (uint32_t c = 0; c < n_iter; c += 32u) {
+        float vn[32];
+#pragma unroll
+        for (uint32_t u = 0; u < 32u; u++) {
+            const uint32_t j = c + 32u + u;
+            const int32_t pn = j < n_iter ? s_ps[j] : -1;
+            vn[u] = pn >= 0 ? m5_kv_ld<KVT>(vbase + (uint64_t)pn * kv_dim) : 0.0f;
+        }
+        float fo[32], fn[32]; int32_t pp[32];
+#pragma unroll
+        for (uint32_t u = 0; u < 32u; u++) {
+            const uint32_t j = c + u;
+            pp[u] = j < n_iter ? s_ps[j] : -1;
+            fo[u] = j < n_iter ? s_eo[j] : 1.0f; fn[u] = j < n_iter ? s_en[j] : 0.0f;
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < 32u; u++) {
+            if (pp[u] < 0) continue;
+            const float e_old = fo[u];
+            const float e_new = fn[u];
+            acc = acc * e_old + e_new * vv[u];
+            l_run = l_run * e_old + e_new;
+        }
+#pragma unroll
+        for (uint32_t u = 0; u < 32u; u++) vv[u] = vn[u];
+    }
+    out[((uint64_t)t * n_heads + h) * head_dim + d] = l_run > 0.0f ? (acc / l_run) : 0.0f;
+}
+
 /* 13. MoE Router (score or logit bias space, logsigmoid-normalized softmax * routed_scale) */
 /* 13. Parallel MoE router: 256 threads/token, exact tie-breaking (e < best_e) */
 __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
@@ -1751,10 +1909,27 @@ extern "C" int ds4_gpu_m5_attn_nope_mqa_tensor(
         }
         if (dec_scr && dec_pos) {
             const int f16 = m5_gpu::m5_kv_f16() ? 1 : 0;
+            static int dec_v2 = -1;
+            if (dec_v2 < 0) dec_v2 = getenv("DS4_M5_ATTN_DEC_V2") != NULL;
+            const dim3 g2(n_heads, n_tokens, head_dim / 32u);
+            if (!dec_v2) {
+                const dim3 g1(n_heads, n_tokens, 8u);
+                m5_gpu::attn_dec_scores3_kernel<<<g1, 256, 0, cuda_decode_stream()>>>(
+                    dec_scr, dec_pos, (const float *)q->ptr, kv_k->ptr, f16, (const int32_t *)sel->ptr,
+                    n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
+                if (f16)
+                    m5_gpu::attn_dec_accum3_kernel<__half><<<g2, 32, 0, cuda_decode_stream()>>>(
+                        (float *)out->ptr, dec_scr, dec_pos, (const __half *)kv_v->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k, (const int32_t *)sel->ptr);
+                else
+                    m5_gpu::attn_dec_accum3_kernel<float><<<g2, 32, 0, cuda_decode_stream()>>>(
+                        (float *)out->ptr, dec_scr, dec_pos, (const float *)kv_v->ptr,
+                        n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k, (const int32_t *)sel->ptr);
+                return m5_gpu::ok_launch("Mistral 5 attn_dec3");
+            }
             m5_gpu::attn_dec_scores_kernel<<<grid, 1024, 0, cuda_decode_stream()>>>(
                 dec_scr, dec_pos, (const float *)q->ptr, kv_k->ptr, f16, (const int32_t *)sel->ptr,
                 n_tokens, pos0, m5_gpu::g_m5_d_pos0, n_heads, n_kv_heads, dsa_top_k);
-            const dim3 g2(n_heads, n_tokens, head_dim / 32u);
             if (f16)
                 m5_gpu::attn_dec_accum_kernel<__half><<<g2, 32, 0, cuda_decode_stream()>>>(
                     (float *)out->ptr, dec_scr, dec_pos, (const __half *)kv_v->ptr,
