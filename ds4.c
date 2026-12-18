@@ -64882,6 +64882,8 @@ typedef struct {
     uint8_t       **ram_up_chunk;
     uint8_t       **ram_dn_chunk;
     int32_t        *ram_layer_slot; /* [layers * NE] -> RAM slot or -1 */
+    uint32_t       *ram_slot_d2h_seq; /* [ram_n_slots] swap seq when slot was last written by D2H */
+    uint32_t        ram_swap_seq;
     ds4_gpu_tensor *swap_scr_up;
     ds4_gpu_tensor *swap_scr_dn;
     uint32_t        swap_scr_n;
@@ -74589,13 +74591,14 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_lru_prev);
     free(g->ssd_lru_next);
     free(g->ssd_layer_slot);
-    free(g->ssd_top_idx_host);
+    if (g->ram_tier) ds4_gpu_host_free(g->ssd_top_idx_host); else free(g->ssd_top_idx_host);
     if (g->ram_tier) ds4_gpu_host_free(g->ssd_slots_host); else free(g->ssd_slots_host);
     if (g->ram_up_chunk) for (uint32_t c = 0; c < g->ram_n_chunks; c++) ds4_gpu_host_free(g->ram_up_chunk[c]);
     if (g->ram_dn_chunk) for (uint32_t c = 0; c < g->ram_n_chunks; c++) ds4_gpu_host_free(g->ram_dn_chunk[c]);
     free(g->ram_up_chunk);
     free(g->ram_dn_chunk);
     free(g->ram_layer_slot);
+    free(g->ram_slot_d2h_seq);
     ds4_gpu_tensor_free(g->swap_scr_up);
     ds4_gpu_tensor_free(g->swap_scr_dn);
     free(g->swap_vslot);
@@ -74834,7 +74837,7 @@ static uint32_t m5_moe_rank(uint32_t il, uint32_t *n_moe_out) {
  * then upload the slot indices into `g->ssd_slots_gpu`.
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
 static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
-                                           uint32_t il, uint32_t T) {
+                                           uint32_t il, uint32_t T, bool use_graph_stream) {
     const double t0 = m5_now_ms();
     const uint32_t K = DS4_N_EXPERT_USED;
     const uint32_t NE = DS4_N_EXPERT;
@@ -74979,6 +74982,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
         /* RAM tier: misses[] victims were relinked above; ram_layer_slot of the
          * incoming expert gives its RAM slot, which receives the victim. */
         uint32_t n_swap = 0;
+        int need_raw_sync = 0;
+        int32_t swap_rslot_stack[256];
+        int32_t *swap_rslots = n_miss <= 256u ? swap_rslot_stack : xmalloc((size_t)n_miss * sizeof(int32_t));
         for (uint32_t m_i = 0; m_i < n_miss; m_i++) {
             const uint32_t e = misses[m_i].expert;
             const int32_t v = misses[m_i].victim;
@@ -74986,6 +74992,10 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             const int32_t r = *rp;
             if (r < 0) { ok = false; break; }
             *rp = -1;
+            if (g->ram_slot_d2h_seq && g->ram_slot_d2h_seq[r] &&
+                g->ram_slot_d2h_seq[r] + 2u > g->ram_swap_seq) {
+                need_raw_sync = 1;
+            }
             const int32_t old_key = misses[m_i].old_key;
             if (old_key >= 0) {
                 const uint32_t old_il = (uint32_t)old_key >> 16;
@@ -74997,6 +75007,7 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
                                      (uint64_t)((uint32_t)r % g->ram_chunk_slots) * g->ssd_up_exp_bytes;
             g->swap_ram_dn[n_swap] = g->ram_dn_chunk[(uint32_t)r / g->ram_chunk_slots] +
                                      (uint64_t)((uint32_t)r % g->ram_chunk_slots) * g->ssd_dn_exp_bytes;
+            swap_rslots[n_swap] = r;
             n_swap++;
             if (old_key < 0) {
                 /* free VRAM slot: plain fill, RAM slot r becomes unused */
@@ -75008,11 +75019,18 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             }
         }
         if (ok && n_swap) {
-            ok = ds4_gpu_m5_expert_swap(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
+            g->ram_swap_seq++;
+            if (g->ram_slot_d2h_seq) {
+                for (uint32_t s_i = 0; s_i < n_swap; s_i++) {
+                    g->ram_slot_d2h_seq[swap_rslots[s_i]] = g->ram_swap_seq;
+                }
+            }
+            ok = ds4_gpu_m5_expert_swap_ex(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
                     g->swap_scr_up, g->swap_scr_dn, g->swap_scr_n, n_swap, g->swap_vslot,
-                    g->swap_ram_up, g->swap_ram_dn) != 0;
+                    g->swap_ram_up, g->swap_ram_dn, need_raw_sync, 1) != 0;
             g->ram_swaps += n_swap;
         }
+        if (swap_rslots != swap_rslot_stack) free(swap_rslots);
     } else if (ok && n_miss > 0) {
         const uint64_t up_base = l->ffn_up_exps->abs_offset;
         const uint64_t dn_base = l->ffn_down_exps->abs_offset;
@@ -75139,12 +75157,13 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             if (!dst) ok = false;
             else memcpy(dst, slots, (size_t)total * sizeof(int32_t));
         } else if (g->ram_tier) {
-            ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
             g->ssd_xmap_ready = false;
             g->ssd_xmap_max_tok = 0;
             static int xmap_off = -1;
             if (xmap_off < 0) xmap_off = getenv("DS4_M5_NO_XMAP") != NULL;
-            if (ok && !xmap_off && T > 8u && g->tp_world != 2u) {
+            const void *xmap_src = NULL;
+            uint64_t xmap_off_bytes = 0, xmap_bytes = 0;
+            if (!xmap_off && T > 8u && g->tp_world != 2u) {
                 int32_t *xmap = slots + (size_t)g->ssd_t_cap * K;
                 uint32_t e_cnt_stack[1024];
                 uint32_t *e_cnt = NE <= 1024u ? e_cnt_stack : xmalloc((size_t)NE * sizeof(uint32_t));
@@ -75162,12 +75181,18 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
                 }
                 if (e_cnt != e_cnt_stack) free(e_cnt);
                 if (good) {
-                    ok = ds4_gpu_tensor_write_async(g->ssd_slots_gpu, (uint64_t)g->ssd_t_cap * K * sizeof(int32_t),
-                                                    xmap, (uint64_t)NE * sizeof(int32_t)) != 0;
-                    g->ssd_xmap_ready = ok;
+                    xmap_src = xmap;
+                    xmap_off_bytes = (uint64_t)g->ssd_t_cap * K * sizeof(int32_t);
+                    xmap_bytes = (uint64_t)NE * sizeof(int32_t);
+                    g->ssd_xmap_ready = true;
                     g->ssd_xmap_max_tok = max_cnt;
                 }
             }
+            ok = ds4_gpu_m5_slots_upload_and_sync(g->ssd_slots_gpu,
+                    0, slots, (uint64_t)total * sizeof(int32_t),
+                    xmap_off_bytes, xmap_src, xmap_bytes,
+                    use_graph_stream ? 1 : 0) != 0;
+            if (!ok) g->ssd_xmap_ready = false;
         } else {
             ok = ds4_gpu_tensor_write(g->ssd_slots_gpu, 0, slots, (uint64_t)total * sizeof(int32_t)) != 0;
         }
@@ -75293,6 +75318,8 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
     }
     g->ram_layer_slot = xmalloc((size_t)n_layers * NE * sizeof(int32_t));
     for (size_t i = 0; i < (size_t)n_layers * NE; i++) g->ram_layer_slot[i] = -1;
+    g->ram_slot_d2h_seq = xcalloc(g->ram_n_slots ? g->ram_n_slots : 1u, sizeof(uint32_t));
+    g->ram_swap_seq = 0;
     m5_ram_job *jobs = xmalloc((size_t)n_keys * sizeof(m5_ram_job));
     for (uint32_t i = 0; i < n_keys; i++) {
         const uint32_t il = (uint32_t)keys[i] >> 16, e = (uint32_t)keys[i] & 0xffffu;
@@ -75554,10 +75581,12 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         if (getenv("DS4_M5_MEMDBG")) fprintf(stderr, "ds4: memdbg after expert pool: free %.0f MiB\n", ds4_gpu_tier_free_vram(0)/1048576.0);
         ok = ok && g->ssd_up_pool && g->ssd_dn_pool && g->ssd_slots_gpu;
         if (ok && getenv("DS4_M5_RAM_TIER") && atoi(getenv("DS4_M5_RAM_TIER")) > 0) {
+            free(g->ssd_top_idx_host);
+            g->ssd_top_idx_host = ds4_gpu_host_alloc((uint64_t)T * K * sizeof(int32_t));
             free(g->ssd_slots_host);
             g->ssd_slots_host = ds4_gpu_host_alloc(((uint64_t)T * K + DS4_N_EXPERT) * sizeof(int32_t));
             g->ram_tier = true; /* so free() uses the pinned path even on failure */
-            ok = g->ssd_slots_host != NULL;
+            ok = g->ssd_top_idx_host != NULL && g->ssd_slots_host != NULL;
             g->ram_tier = false;
             if (ok) ok = m5_ram_tier_init(g, m, w, (uint32_t)T);
             if (!ok) g->ram_tier = true;
@@ -75848,14 +75877,19 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                 w->token_embd->abs_offset, w->token_embd->type, T, E, V, WR) != 0;
     }
 
+    static int async_pipe_off = -1;
+    if (async_pipe_off < 0) async_pipe_off = getenv("DS4_M5_NO_ASYNC_PIPE") != NULL;
+    const bool async_pipe = g->ssd_streaming && g->ram_tier && !async_pipe_off;
+
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && (ok || seg_skip); il++) {
         const ds4_layer_weights *l = &w->layer[il];
         const bool is_moe = ds4_m5_is_moe(il);
 
         /* Shortcut-MoE reads R_in (the wide residual BEFORE the mixer).
-         * Computing rx, router top_idx/top_w, and latent BEFORE the mixer
-         * eliminates the full R_in tensor copy AND allows --ssd-streaming to
-         * overlap parallel NVMe expert loads with the entire Mixer + Shared Expert! */
+         * Computing rx and router top_idx/top_w BEFORE the mixer eliminates
+         * the full R_in tensor copy AND allows async_pipe to queue latent +
+         * Mixer + Shared Expert immediately on GPU without host sync while
+         * CPU reads top_idx and runs full-duplex H2D/D2H swaps concurrently! */
         if (is_moe) {
             ok = ok && ds4_gpu_m5_wr_read_rms_tensor(g->rx, g->R, m->map, m->size,
                     l->m5_moe_sc_read->abs_offset, l->m5_moe_sc_norm->abs_offset, T, E, WR, DS4_RMS_EPS);
@@ -75863,29 +75897,39 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
                     g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
-            ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
-            M5_SEG_END();
-            if (g->ssd_streaming && ok) {
-                const double tw0 = m5_now_ms();
-                ok = ds4_gpu_end_commands() != 0;
-                in_cmd = false;
-                g->ssd_wait_ms += (m5_now_ms() - tw0);
+            if (async_pipe) {
+                M5_SEG_END();
                 if (ok) {
-                    const size_t idx_bytes = (size_t)T * K * sizeof(int32_t);
-                    if (g->ssd_direct_ptr && !seg_mode) {
-                        const void *src = ds4_gpu_tensor_contents(g->top_idx);
-                        if (!src) ok = false;
-                        else memcpy(g->ssd_top_idx_host, src, idx_bytes);
-                    } else {
-                        ok = ds4_gpu_tensor_read(g->top_idx, 0, g->ssd_top_idx_host, (uint64_t)idx_bytes) != 0;
+                    const uint64_t idx_bytes = (uint64_t)T * K * sizeof(int32_t);
+                    ok = ds4_gpu_m5_read_top_idx_async(g->top_idx, g->ssd_top_idx_host, idx_bytes, seg_mode ? 1 : 0) != 0;
+                }
+                M5_SEG_BEGIN();
+                ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
+            } else {
+                ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
+                M5_SEG_END();
+                if (g->ssd_streaming && ok) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_end_commands() != 0;
+                    in_cmd = false;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                    if (ok) {
+                        const size_t idx_bytes = (size_t)T * K * sizeof(int32_t);
+                        if (g->ssd_direct_ptr && !seg_mode) {
+                            const void *src = ds4_gpu_tensor_contents(g->top_idx);
+                            if (!src) ok = false;
+                            else memcpy(g->ssd_top_idx_host, src, idx_bytes);
+                        } else {
+                            ok = ds4_gpu_tensor_read(g->top_idx, 0, g->ssd_top_idx_host, (uint64_t)idx_bytes) != 0;
+                        }
+                    }
+                    if (ok) {
+                        ok = ds4_gpu_begin_commands() != 0;
+                        in_cmd = ok;
                     }
                 }
-                if (ok) {
-                    ok = ds4_gpu_begin_commands() != 0;
-                    in_cmd = ok;
-                }
+                M5_SEG_BEGIN();
             }
-            M5_SEG_BEGIN();
         }
 
         /* 1. Mixer */
@@ -75970,7 +76014,12 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
                 M5_SEG_END();
-                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T);
+                if (async_pipe && ok) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_m5_wait_top_idx() != 0;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                }
+                ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, seg_mode);
                 M5_SEG_BEGIN();
                 if (ok && g->ssd_xmap_ready) {
                     /* Prefill: MMQ grid over the layer's NE experts (ids = router ids),
@@ -76348,29 +76397,40 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
             ok = ok && ds4_gpu_m5_moe_router_tensor(g->top_idx, g->top_w, g->router_logits,
                           m->map, m->size, w->m5_mtp_exp_probs_b->abs_offset, 1, NE, K,
                           g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
-            ok = ok && m5_graph_dense_mm(g->latent, m, w->m5_mtp_moe_down_proj, r_in, 1);
-            MTP_SEG_END();
-            if (g->ssd_streaming && ok) {
-                const double tw0 = m5_now_ms();
-                ok = ds4_gpu_end_commands() != 0;
-                in_cmd = false;
-                g->ssd_wait_ms += (m5_now_ms() - tw0);
+            const bool mtp_async_pipe = g->ssd_streaming && g->ram_tier && getenv("DS4_M5_NO_ASYNC_PIPE") == NULL;
+            if (mtp_async_pipe) {
+                MTP_SEG_END();
                 if (ok) {
-                    const size_t idx_bytes = (size_t)K * sizeof(int32_t);
-                    if (g->ssd_direct_ptr && !mtp_seg_mode) {
-                        const void *src = ds4_gpu_tensor_contents(g->top_idx);
-                        if (!src) ok = false;
-                        else memcpy(g->ssd_top_idx_host, src, idx_bytes);
-                    } else {
-                        ok = ds4_gpu_tensor_read(g->top_idx, 0, g->ssd_top_idx_host, (uint64_t)idx_bytes) != 0;
+                    ok = ds4_gpu_m5_read_top_idx_async(g->top_idx, g->ssd_top_idx_host,
+                            (uint64_t)K * sizeof(int32_t), mtp_seg_mode ? 1 : 0) != 0;
+                }
+                MTP_SEG_BEGIN();
+                ok = ok && m5_graph_dense_mm(g->latent, m, w->m5_mtp_moe_down_proj, r_in, 1);
+            } else {
+                ok = ok && m5_graph_dense_mm(g->latent, m, w->m5_mtp_moe_down_proj, r_in, 1);
+                MTP_SEG_END();
+                if (g->ssd_streaming && ok) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_end_commands() != 0;
+                    in_cmd = false;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                    if (ok) {
+                        const size_t idx_bytes = (size_t)K * sizeof(int32_t);
+                        if (g->ssd_direct_ptr && !mtp_seg_mode) {
+                            const void *src = ds4_gpu_tensor_contents(g->top_idx);
+                            if (!src) ok = false;
+                            else memcpy(g->ssd_top_idx_host, src, idx_bytes);
+                        } else {
+                            ok = ds4_gpu_tensor_read(g->top_idx, 0, g->ssd_top_idx_host, (uint64_t)idx_bytes) != 0;
+                        }
+                    }
+                    if (ok) {
+                        ok = ds4_gpu_begin_commands() != 0;
+                        in_cmd = ok;
                     }
                 }
-                if (ok) {
-                    ok = ds4_gpu_begin_commands() != 0;
-                    in_cmd = ok;
-                }
+                MTP_SEG_BEGIN();
             }
-            MTP_SEG_BEGIN();
             /* Shared expert runs while CPU prepares SSD slots for MTP MoE */
             ok = ok && m5_graph_dense_mm(g->ffn_h, m, w->m5_mtp_up_shexp, g->mtp_xn, 1);
             ok = ok && ds4_gpu_m5_sqrelu_tensor(g->ffn_h, FE, g_ds4_m5.sqrelu_clamp);
@@ -76380,12 +76440,17 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
                 MTP_SEG_END();
+                if (mtp_async_pipe && ok) {
+                    const double tw0 = m5_now_ms();
+                    ok = ds4_gpu_m5_wait_top_idx() != 0;
+                    g->ssd_wait_ms += (m5_now_ms() - tw0);
+                }
                 if (ok) {
                     ds4_layer_weights mtp_l;
                     memset(&mtp_l, 0, sizeof(mtp_l));
                     mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                     mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
-                    ok = m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1);
+                    ok = m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1, mtp_seg_mode);
                 }
                 MTP_SEG_BEGIN();
                 ok = ok && ds4_gpu_m5_moe_experts_up_sqrelu_buf_tensor(g->moe_h, g->latent,

@@ -91,6 +91,19 @@ int ds4_gpu_m5_expert_swap(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn, uint32_t scr_n,
                            uint32_t n, const int32_t *vslot,
                            void *const *ram_up, void *const *ram_dn);
+int ds4_gpu_m5_expert_swap_ex(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                              uint64_t up_bytes, uint64_t dn_bytes,
+                              ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn, uint32_t scr_n,
+                              uint32_t n, const int32_t *vslot,
+                              void *const *ram_up, void *const *ram_dn,
+                              int need_raw_sync, int defer_compute_wait);
+int ds4_gpu_m5_read_top_idx_async(const ds4_gpu_tensor *top_idx, void *host_pinned,
+                                  uint64_t bytes, int use_graph_stream);
+int ds4_gpu_m5_wait_top_idx(void);
+int ds4_gpu_m5_slots_upload_and_sync(ds4_gpu_tensor *slots_gpu,
+                                     uint64_t off1, const void *src1, uint64_t bytes1,
+                                     uint64_t off2, const void *src2, uint64_t bytes2,
+                                     int use_graph_stream);
 void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offset_elems);
 void ds4_gpu_m5_set_moe_ncols_max(int max_cols);
 int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
