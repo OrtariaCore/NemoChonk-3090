@@ -952,6 +952,23 @@ int ds4_mmq_q4_K_dense_pair_vec(
 // default stream.
 void ds4_pool_set_stream(cudaStream_t stream);
 
+/* Precomputed-map MoE MMQ for streaming H2D-only prefill (skips mm_ids_helper).
+ * ids_src1 may be NULL (identity 0..n_rows-1). xmap may be NULL (contiguous W). */
+int ds4_mmq_q3_K_moe_precomputed(
+    const void    * W,
+    const float   * X_f32,
+    const int32_t * ids_src1,
+    const int32_t * ids_dst,
+    const int32_t * expert_bounds,
+    float         * out_f32,
+    int             M,
+    int             K,
+    int             n_rows,
+    int             n_experts,
+    int             ncols_max,
+    const int32_t * xmap,
+    cudaStream_t    stream);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

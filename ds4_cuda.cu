@@ -3344,6 +3344,7 @@ extern "C" void ds4_gpu_host_free(void *ptr) {
  * compute (PCIe is full duplex, the 3090 has two copy engines). */
 static cudaStream_t g_m5_h2d_stream, g_m5_d2h_stream;
 static cudaEvent_t  g_m5_h2d_ev[2], g_m5_d2h_ev[2];
+static cudaEvent_t  g_m5_bank_h2d_ev[4], g_m5_bank_comp_ev[4];
 static cudaEvent_t  g_m5_router_ev, g_m5_h2d_ready_ev;
 static uint32_t     g_m5_swap_batch;
 
@@ -3359,6 +3360,11 @@ static int m5_swap_streams_init(void) {
         if (cudaEventCreateWithFlags(&g_m5_h2d_ev[i], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&g_m5_d2h_ev[i], cudaEventDisableTiming) != cudaSuccess) return 0;
         (void)cudaEventRecord(g_m5_d2h_ev[i], g_m5_d2h_stream);
+    }
+    for (int i = 0; i < 4; i++) {
+        if (cudaEventCreateWithFlags(&g_m5_bank_h2d_ev[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_m5_bank_comp_ev[i], cudaEventDisableTiming) != cudaSuccess) return 0;
+        (void)cudaEventRecord(g_m5_bank_comp_ev[i], (cudaStream_t)0);
     }
     if (cudaEventCreateWithFlags(&g_m5_router_ev, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&g_m5_h2d_ready_ev, cudaEventDisableTiming) != cudaSuccess) return 0;
@@ -3500,6 +3506,120 @@ extern "C" int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *d
                                       void *const *ram_up, void *const *ram_dn) {
     return ds4_gpu_m5_expert_fill_ex(up_pool, dn_pool, up_bytes, dn_bytes,
                                      n, vslot, ram_up, ram_dn, 1, 0);
+}
+
+/* Streaming H2D-only prefill ping-pong bank helpers (up to 4 banks; ZERO D2H, ZERO hotlist eviction). */
+extern "C" int ds4_gpu_m5_stream_sync_prev_d2h(void) {
+    if (!m5_swap_streams_init()) return 0;
+    if (cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[0], 0) != cudaSuccess ||
+        cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[1], 0) != cudaSuccess) {
+        return cuda_ok(cudaGetLastError(), "m5 stream sync prev d2h");
+    }
+    return 1;
+}
+
+extern "C" int ds4_gpu_m5_stream_bank_h2d(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                          uint64_t up_bytes, uint64_t dn_bytes,
+                                          uint32_t bank_id, uint32_t bank_slot0, uint32_t n,
+                                          void *const *ram_up, void *const *ram_dn) {
+    if (!n) return 1;
+    if (!m5_swap_streams_init()) return 0;
+    const uint32_t b = bank_id & 3u;
+    if (cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_bank_comp_ev[b], 0) != cudaSuccess) {
+        return cuda_ok(cudaGetLastError(), "m5 stream bank wait comp");
+    }
+    char *up = (char *)up_pool->ptr, *dn = (char *)dn_pool->ptr;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t v = (uint64_t)(bank_slot0 + i);
+        if (cudaMemcpyAsync(up + v * up_bytes, ram_up[i], up_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess ||
+            cudaMemcpyAsync(dn + v * dn_bytes, ram_dn[i], dn_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess) {
+            return cuda_ok(cudaGetLastError(), "m5 stream bank h2d");
+        }
+    }
+    return cuda_ok(cudaEventRecord(g_m5_bank_h2d_ev[b], g_m5_h2d_stream), "m5 stream bank h2d rec");
+}
+
+extern "C" int ds4_gpu_m5_stream_bank_wait_h2d(uint32_t bank_id) {
+    if (!m5_swap_streams_init()) return 0;
+    const uint32_t b = bank_id & 3u;
+    return cuda_ok(cudaStreamWaitEvent(cuda_decode_stream(), g_m5_bank_h2d_ev[b], 0), "m5 stream wait h2d");
+}
+
+extern "C" int ds4_gpu_m5_stream_bank_mark_comp(uint32_t bank_id) {
+    if (!m5_swap_streams_init()) return 0;
+    const uint32_t b = bank_id & 3u;
+    return cuda_ok(cudaEventRecord(g_m5_bank_comp_ev[b], cuda_decode_stream()), "m5 stream mark comp");
+}
+
+extern "C" int ds4_gpu_m5_stream_map_upload(ds4_gpu_tensor *dev_buf, const void *host_pinned, uint64_t bytes) {
+    if (!dev_buf || !host_pinned || bytes > dev_buf->bytes) return 0;
+    if (!bytes) return 1;
+    return cuda_ok(cudaMemcpyAsync(dev_buf->ptr, host_pinned, (size_t)bytes,
+                                   cudaMemcpyHostToDevice, cuda_decode_stream()),
+                   "m5 stream map upload");
+}
+
+/* Deferred D2H writeback for single-copy-engine GPUs (RTX 3090):
+ * Stage D2D(victim -> swap_scr) + H2D(ram -> vslot) on g_m5_h2d_stream without
+ * starting D2H during MoE layers 4..39; flush all D2H at once before w->output
+ * so D2H runs during the 4ms zero-H2D window (LM head + MTP draft + Dense L0..3). */
+extern "C" int ds4_gpu_m5_expert_swap_defer_stage(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                                  uint64_t up_bytes, uint64_t dn_bytes,
+                                                  ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn,
+                                                  uint32_t half_id, uint32_t scr_slot0, uint32_t n,
+                                                  const int32_t *vslot, void *const *ram_up, void *const *ram_dn,
+                                                  int need_raw_sync, int wait_half_free) {
+    if (!n) return 1;
+    if (!m5_swap_streams_init()) return 0;
+    const uint32_t h = half_id & 1u;
+    if (wait_half_free &&
+        cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[h], 0) != cudaSuccess) {
+        return cuda_ok(cudaGetLastError(), "m5 defer wait half");
+    }
+    if (need_raw_sync &&
+        cudaStreamWaitEvent(g_m5_h2d_stream, g_m5_d2h_ev[h ^ 1u], 0) != cudaSuccess) {
+        return cuda_ok(cudaGetLastError(), "m5 defer raw sync");
+    }
+    char *up = (char *)up_pool->ptr, *dn = (char *)dn_pool->ptr;
+    char *su = (char *)scr_up->ptr + (uint64_t)scr_slot0 * up_bytes;
+    char *sd = (char *)scr_dn->ptr + (uint64_t)scr_slot0 * dn_bytes;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t v = (uint64_t)vslot[i];
+        if (cudaMemcpyAsync(su + i * up_bytes, up + v * up_bytes, up_bytes, cudaMemcpyDeviceToDevice, g_m5_h2d_stream) != cudaSuccess ||
+            cudaMemcpyAsync(sd + i * dn_bytes, dn + v * dn_bytes, dn_bytes, cudaMemcpyDeviceToDevice, g_m5_h2d_stream) != cudaSuccess) {
+            return cuda_ok(cudaGetLastError(), "m5 defer d2d");
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t v = (uint64_t)vslot[i];
+        if (cudaMemcpyAsync(up + v * up_bytes, ram_up[i], up_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess ||
+            cudaMemcpyAsync(dn + v * dn_bytes, ram_dn[i], dn_bytes, cudaMemcpyHostToDevice, g_m5_h2d_stream) != cudaSuccess) {
+            return cuda_ok(cudaGetLastError(), "m5 defer h2d");
+        }
+    }
+    return 1;
+}
+
+extern "C" int ds4_gpu_m5_expert_swap_defer_flush(ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn,
+                                                  uint64_t up_bytes, uint64_t dn_bytes,
+                                                  uint32_t half_id, uint32_t scr_slot0, uint32_t n,
+                                                  void *const *ram_up, void *const *ram_dn) {
+    if (!n) return 1;
+    if (!m5_swap_streams_init()) return 0;
+    const uint32_t h = half_id & 1u;
+    if (cudaEventRecord(g_m5_h2d_ev[h], g_m5_h2d_stream) != cudaSuccess ||
+        cudaStreamWaitEvent(g_m5_d2h_stream, g_m5_h2d_ev[h], 0) != cudaSuccess) {
+        return cuda_ok(cudaGetLastError(), "m5 defer flush sync");
+    }
+    char *su = (char *)scr_up->ptr + (uint64_t)scr_slot0 * up_bytes;
+    char *sd = (char *)scr_dn->ptr + (uint64_t)scr_slot0 * dn_bytes;
+    for (uint32_t i = 0; i < n; i++) {
+        if (cudaMemcpyAsync(ram_up[i], su + i * up_bytes, up_bytes, cudaMemcpyDeviceToHost, g_m5_d2h_stream) != cudaSuccess ||
+            cudaMemcpyAsync(ram_dn[i], sd + i * dn_bytes, dn_bytes, cudaMemcpyDeviceToHost, g_m5_d2h_stream) != cudaSuccess) {
+            return cuda_ok(cudaGetLastError(), "m5 defer d2h");
+        }
+    }
+    return cuda_ok(cudaEventRecord(g_m5_d2h_ev[h], g_m5_d2h_stream), "m5 defer d2h rec");
 }
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {

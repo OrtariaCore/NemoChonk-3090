@@ -402,6 +402,95 @@ __global__ void conv1d_hist_update_kernel(float *hist, const float *x, uint32_t 
     for (uint32_t j = 0; j < ht; j++) hist[(uint64_t)j * C + c] = tmp[j];
 }
 
+/* 8a. Warp-per-dv-column GDP scan for qk_d == 128, v_d % 4 == 0:
+ * Block (32 lanes x 4 warps = 128 threads), Grid (v_heads, v_d / 4) = 384 blocks on Nano.
+ * Each lane owns 4 consecutive dk rows of column dv (only 4 state registers -> 100% occupancy).
+ * ZERO __syncthreads(), ZERO shared memory, fused kn2+sk warp-xor reductions, coalesced float4 loads.
+ * Bit-identical across T=1 base decode and T=2..4 MTP verify. */
+__global__ void __launch_bounds__(128, 8) gdp_scan_warp_kernel(
+        float * __restrict__ o_out, float * __restrict__ S_buf, float * __restrict__ S_snap_t0,
+        const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+        const float * __restrict__ dec_raw, const float * __restrict__ beta_raw,
+        const float * __restrict__ a_log, const float * __restrict__ dt_bias,
+        uint32_t T, uint32_t qk_heads, uint32_t v_heads,
+        uint32_t v_d, uint32_t nh, float decay_lb, uint32_t snap_steps) {
+    const uint32_t hv = blockIdx.x;
+    const uint32_t lane = threadIdx.x; /* 0..31: dk = lane*4 .. lane*4+3 */
+    const uint32_t wy = threadIdx.y;   /* 0..3 */
+    const uint32_t dv = blockIdx.y * 4u + wy;
+    if (hv >= v_heads || dv >= v_d) return;
+
+    const uint32_t qk_d = 128u;
+    const uint32_t hqk = hv / (v_heads / qk_heads);
+    const uint32_t qk_dim = qk_heads * qk_d;
+    const uint32_t v_dim = v_heads * v_d;
+    const float q_scale = 0.08838834764831844f; /* rsqrtf(128.0f) */
+    const float a_exp = expf(a_log[hv]);
+    const float dt_b = dt_bias[hv];
+
+    const uint32_t dk0 = lane * 4u;
+    float *Sh = S_buf + (uint64_t)hv * qk_d * v_d;
+    float s0 = Sh[(uint64_t)(dk0 + 0u) * v_d + dv];
+    float s1 = Sh[(uint64_t)(dk0 + 1u) * v_d + dv];
+    float s2 = Sh[(uint64_t)(dk0 + 2u) * v_d + dv];
+    float s3 = Sh[(uint64_t)(dk0 + 3u) * v_d + dv];
+
+    for (uint32_t t = 0; t < T; t++) {
+        /* 1. Decay gate */
+        float ld = -a_exp * softplusf(dec_raw[(uint64_t)t * v_heads + hv] + dt_b);
+        if (decay_lb < 0.0f && ld < decay_lb) ld = decay_lb;
+        const float alpha = expf(ld);
+        s0 *= alpha; s1 *= alpha; s2 *= alpha; s3 *= alpha;
+
+        /* 2. nh sequential Householder delta steps (zero __syncthreads!) */
+        for (uint32_t step = 0; step < nh; step++) {
+            const float *kt = k + (uint64_t)t * nh * qk_dim + (uint64_t)(hqk * nh + step) * qk_d;
+            const float4 k4 = ((const float4 *)kt)[lane];
+            float kn2 = k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w;
+            float sk  = s0 * k4.x + s1 * k4.y + s2 * k4.z + s3 * k4.w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                kn2 += __shfl_xor_sync(0xffffffffu, kn2, off);
+                sk  += __shfl_xor_sync(0xffffffffu, sk, off);
+            }
+            const float kinv = rsqrtf(kn2 + 1e-6f);
+            const float beta = sigmoidf(beta_raw[(uint64_t)t * nh * v_heads + (uint64_t)hv * nh + step]);
+            const float vt = v[(uint64_t)t * nh * v_dim + (uint64_t)(hv * nh + step) * v_d + dv];
+            const float delta_k = beta * (vt - sk * kinv) * kinv;
+            s0 += k4.x * delta_k;
+            s1 += k4.y * delta_k;
+            s2 += k4.z * delta_k;
+            s3 += k4.w * delta_k;
+        }
+
+        /* 3. Query readout */
+        const float *qt = q + ((uint64_t)t * qk_dim + (uint64_t)hqk * qk_d);
+        const float4 q4 = ((const float4 *)qt)[lane];
+        float qn2 = q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w;
+        float acc = s0 * q4.x + s1 * q4.y + s2 * q4.z + s3 * q4.w;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            qn2 += __shfl_xor_sync(0xffffffffu, qn2, off);
+            acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0u) {
+            o_out[(uint64_t)t * v_dim + (uint64_t)hv * v_d + dv] = acc * rsqrtf(qn2 + 1e-6f) * q_scale;
+        }
+        if (t < snap_steps && S_snap_t0) {
+            float *Ssnap = S_snap_t0 + (uint64_t)t * v_heads * qk_d * v_d + (uint64_t)hv * qk_d * v_d;
+            Ssnap[(uint64_t)(dk0 + 0u) * v_d + dv] = s0;
+            Ssnap[(uint64_t)(dk0 + 1u) * v_d + dv] = s1;
+            Ssnap[(uint64_t)(dk0 + 2u) * v_d + dv] = s2;
+            Ssnap[(uint64_t)(dk0 + 3u) * v_d + dv] = s3;
+        }
+    }
+
+    Sh[(uint64_t)(dk0 + 0u) * v_d + dv] = s0;
+    Sh[(uint64_t)(dk0 + 1u) * v_d + dv] = s1;
+    Sh[(uint64_t)(dk0 + 2u) * v_d + dv] = s2;
+    Sh[(uint64_t)(dk0 + 3u) * v_d + dv] = s3;
+}
+
 /* 8b. High-occupancy register-resident GDP scan for qk_d == 128, v_d % 16 == 0.
  * Block: (16 dv-cols, 8 dk-slices of 16) = 128 threads. Each thread keeps only 16
  * floats of S in registers (zero local-memory spills) and accesses S_buf coalesced
@@ -2893,6 +2982,22 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)m5_snap_rows(n_tokens) * v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
     static int gdp_old = -1;
     if (gdp_old < 0) gdp_old = getenv("DS4_M5_GDP_OLD") != NULL;
+    static int gdp_warp_off = -1;
+    if (gdp_warp_off < 0) gdp_warp_off = getenv("DS4_M5_NO_GDP_WARP") != NULL;
+    /* Warp-per-column scan wins big on prefill (zero __syncthreads over T tokens);
+     * coalesced fast128 stays faster on T<=8 decode/verify where S_buf IO dominates. */
+    if (!gdp_old && !gdp_warp_off && n_tokens > 8u && qk_head_dim == 128u && (v_head_dim % 4u) == 0u) {
+        dim3 grid(v_heads, v_head_dim / 4u);
+        dim3 blk(32u, 4u);
+        m5_gpu::gdp_scan_warp_kernel<<<grid, blk, 0, cuda_decode_stream()>>>(
+            (float *)o_out->ptr, (float *)S_buf->ptr,
+            S_snap_t0 ? (float *)S_snap_t0->ptr : NULL,
+            (const float *)q->ptr, (const float *)k->ptr, (const float *)v->ptr,
+            (const float *)dec_raw->ptr, (const float *)beta_raw->ptr, al, db,
+            n_tokens, qk_heads, v_heads, v_head_dim, num_householder, decay_lower_bound,
+            m5_snap_rows(n_tokens));
+        return m5_gpu::ok_launch("Mistral 5 gdp_scan_warp");
+    }
     if (!gdp_old && qk_head_dim == 128u && (v_head_dim % 16u) == 0u) {
         dim3 grid(v_heads, v_head_dim / 16u);
         dim3 blk(16u, 8u);
@@ -3669,4 +3774,113 @@ extern "C" int ds4_gpu_m5_tp_filter_experts_tensor(
         (const int32_t *)idx_in->ptr, (const float *)w_in->ptr,
         count, exp_first, exp_count);
     return m5_gpu::ok_launch("Mistral 5 tp_filter_experts");
+}
+
+#if !defined(__HIP_PLATFORM_AMD__)
+__global__ static void m5_fill_seq_kernel(int32_t *p, uint32_t n) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = (int32_t)i;
+}
+#endif
+
+extern "C" int ds4_gpu_m5_moe_batch_up_dn_tensor(
+        ds4_gpu_tensor *moe_h, const ds4_gpu_tensor *latent,
+        const ds4_gpu_tensor *w_up_pool, const ds4_gpu_tensor *w_dn_pool,
+        uint32_t slot_base, uint32_t weight_type,
+        const ds4_gpu_tensor *map_gpu,
+        uint64_t off_src1_up, uint64_t off_dst_dn, uint64_t off_bounds, int64_t off_xmap,
+        uint32_t n_rows, uint32_t n_experts, uint32_t ncols_max, uint32_t total_tk,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
+#if !defined(__HIP_PLATFORM_AMD__)
+    if (weight_type != 11u || !n_rows || !n_experts || !moe_h || !latent || !w_up_pool || !w_dn_pool || !map_gpu) return 0;
+    const uint64_t up_row = m5_gpu::row_bytes(weight_type, latent_dim);
+    const uint64_t dn_row = m5_gpu::row_bytes(weight_type, ff_exp);
+    if (!up_row || !dn_row) return 0;
+    const uint64_t up_exp_stride = (uint64_t)ff_exp * up_row;
+    const uint64_t dn_exp_stride = (uint64_t)latent_dim * dn_row;
+    if (!m5_gpu::has_bytes(moe_h, (uint64_t)n_rows * ff_exp * sizeof(float))) return 0;
+
+    const cudaStream_t stream = cuda_decode_stream();
+    static int32_t *g_id_seq = NULL;
+    static uint32_t g_id_seq_cap = 0;
+    if (n_rows > g_id_seq_cap) {
+        const uint32_t new_cap = n_rows < 16384u ? 16384u : n_rows;
+        int32_t *np = NULL;
+        if (cudaMalloc((void **)&np, (size_t)new_cap * sizeof(int32_t)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        m5_fill_seq_kernel<<<(new_cap + 255u) / 256u, 256, 0, stream>>>(np, new_cap);
+        g_id_seq = np;
+        g_id_seq_cap = new_cap;
+    }
+
+    float *scratch = m5_gpu::mmq_down_scratch((size_t)total_tk * latent_dim * sizeof(float), stream);
+    if (!scratch) return 0;
+
+    const int32_t *map_base = (const int32_t *)map_gpu->ptr;
+    const int32_t *src1_up  = map_base + off_src1_up;
+    const int32_t *dst_dn   = map_base + off_dst_dn;
+    const int32_t *bounds   = map_base + off_bounds;
+    const int32_t *xmap_ptr = off_xmap >= 0 ? (map_base + off_xmap) : NULL;
+
+    const char *W_up = (const char *)w_up_pool->ptr + (uint64_t)slot_base * up_exp_stride;
+    const char *W_dn = (const char *)w_dn_pool->ptr + (uint64_t)slot_base * dn_exp_stride;
+
+    if (ds4_mmq_q3_K_moe_precomputed(W_up, (const float *)latent->ptr,
+            src1_up, g_id_seq, bounds, (float *)moe_h->ptr,
+            (int)ff_exp, (int)latent_dim, (int)n_rows, (int)n_experts, (int)ncols_max,
+            xmap_ptr, stream) != 0) return 0;
+
+    const uint32_t cnt = n_rows * ff_exp;
+    m5_gpu::sqrelu_kernel<<<(cnt + 255u) / 256u, 256, 0, stream>>>((float *)moe_h->ptr, cnt, clamp_scale);
+
+    if (ds4_mmq_q3_K_moe_precomputed(W_dn, (const float *)moe_h->ptr,
+            NULL, dst_dn, bounds, scratch,
+            (int)latent_dim, (int)ff_exp, (int)n_rows, (int)n_experts, (int)ncols_max,
+            xmap_ptr, stream) != 0) return 0;
+
+    return m5_gpu::ok_launch("Mistral 5 moe_batch_up_dn");
+#else
+    (void)moe_h; (void)latent; (void)w_up_pool; (void)w_dn_pool; (void)slot_base;
+    (void)weight_type; (void)map_gpu; (void)off_src1_up; (void)off_dst_dn;
+    (void)off_bounds; (void)off_xmap; (void)n_rows; (void)n_experts; (void)ncols_max;
+    (void)total_tk; (void)latent_dim; (void)ff_exp; (void)clamp_scale;
+    return 0;
+#endif
+}
+
+extern "C" int ds4_gpu_m5_moe_down_weighted_sum_scratch_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *top_idx, const ds4_gpu_tensor *top_w,
+        uint32_t n_tokens, uint32_t top_k, uint32_t latent_dim) {
+    if (!out || !top_idx || !top_w || !n_tokens || !top_k || !latent_dim) return 0;
+    const cudaStream_t stream = cuda_decode_stream();
+    float *scratch = m5_gpu::mmq_down_scratch((size_t)n_tokens * top_k * latent_dim * sizeof(float), stream);
+    if (!scratch) return 0;
+    m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, stream>>>(
+        (float *)out->ptr, scratch, (const int32_t *)top_idx->ptr, (const float *)top_w->ptr,
+        n_tokens, top_k, latent_dim);
+    return m5_gpu::ok_launch("Mistral 5 moe_down_weighted_sum_scratch");
+}
+
+__global__ static void m5_replicate_wr_kernel(float * __restrict__ R_out, const float * __restrict__ emb_in,
+                                              uint32_t T, uint32_t E4, uint32_t WR) {
+    const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T || d4 >= E4) return;
+    const float4 v = ((const float4 *)emb_in)[(uint64_t)t * E4 + d4];
+    float4 *dst = (float4 *)R_out + (uint64_t)t * WR * E4 + d4;
+#pragma unroll
+    for (uint32_t s = 0; s < WR; s++) dst[(uint64_t)s * E4] = v;
+}
+
+extern "C" int ds4_gpu_m5_replicate_wr_tensor(ds4_gpu_tensor *R_out, const ds4_gpu_tensor *emb_in,
+                                              uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr) {
+    if (!R_out || !emb_in || !n_tokens || !n_embd || !n_wr || (n_embd & 3u) != 0u) return 0;
+    if (!m5_gpu::has_bytes(R_out, (uint64_t)n_tokens * n_wr * n_embd * sizeof(float)) ||
+        !m5_gpu::has_bytes(emb_in, (uint64_t)n_tokens * n_embd * sizeof(float))) return 0;
+    const uint32_t E4 = n_embd >> 2u;
+    m5_replicate_wr_kernel<<<dim3((E4 + 255u) / 256u, n_tokens), 256, 0, cuda_decode_stream()>>>(
+        (float *)R_out->ptr, (const float *)emb_in->ptr, n_tokens, E4, n_wr);
+    return m5_gpu::ok_launch("Mistral 5 replicate_wr");
 }

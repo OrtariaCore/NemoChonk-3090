@@ -64819,6 +64819,7 @@ typedef struct {
     ds4_gpu_tensor *q_conv;
     ds4_gpu_tensor *k_conv;
     ds4_gpu_tensor *v_conv;
+    ds4_gpu_tensor *kv_conv_ffn_pool; /* shared backing buffer for disjoint k_conv/v_conv, ffn_h, idx_* */
     ds4_gpu_tensor *dec_buf;
     ds4_gpu_tensor *beta_buf;
     ds4_gpu_tensor *gate_buf;
@@ -64890,6 +64891,7 @@ typedef struct {
     uint32_t        ram_swap_seq;
     uint8_t        *host_embd;      /* optional host-resident token_embd (frees ~856 MiB VRAM) */
     float          *host_embd_stage;/* pinned [16 * WR * E] staging for fast T<=16 embed upload */
+    float          *host_embd_chunk;/* pinned [T * E] staging for fast 1x prefill & MTP KV embed upload */
     ds4_gpu_tensor *swap_scr_up;
     ds4_gpu_tensor *swap_scr_dn;
     uint32_t        swap_scr_n;
@@ -64897,6 +64899,20 @@ typedef struct {
     void          **swap_ram_up;
     void          **swap_ram_dn;
     uint64_t        ram_swaps;
+    /* Deferred decode D2H queue (batches D2H into LM-head + MTP + Dense L0..3 window) */
+    uint32_t        d2h_half;
+    uint32_t        d2h_cnt;
+    bool            d2h_half_armed;
+    void           *d2h_ram_up[64];
+    void           *d2h_ram_dn[64];
+    int32_t         d2h_rslot[64];
+    /* Streaming H2D-only prefill state (ZERO D2H, ZERO hotlist eviction) */
+    uint32_t        moe_h_row_cap;
+    int32_t        *stream_map_host[4];
+    ds4_gpu_tensor *stream_map_gpu[4];
+    uint64_t        stream_map_cap;
+    uint32_t        stream_map_ring;
+    uint32_t        stream_bank_seq;
     /* Optional 2-rank Tensor Parallel (expert sharding + latent all-reduce) */
     uint32_t        tp_world;
     uint32_t        tp_rank;
@@ -74610,6 +74626,7 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     ds4_gpu_tensor_free(g->q_conv);
     ds4_gpu_tensor_free(g->k_conv);
     ds4_gpu_tensor_free(g->v_conv);
+    ds4_gpu_tensor_free(g->kv_conv_ffn_pool);
     ds4_gpu_tensor_free(g->dec_buf);
     ds4_gpu_tensor_free(g->beta_buf);
     ds4_gpu_tensor_free(g->gate_buf);
@@ -74653,11 +74670,16 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ram_slot_d2h_seq);
     free(g->host_embd);
     if (g->host_embd_stage) ds4_gpu_host_free(g->host_embd_stage);
+    if (g->host_embd_chunk) ds4_gpu_host_free(g->host_embd_chunk);
     ds4_gpu_tensor_free(g->swap_scr_up);
     ds4_gpu_tensor_free(g->swap_scr_dn);
     free(g->swap_vslot);
     free(g->swap_ram_up);
     free(g->swap_ram_dn);
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (g->stream_map_host[i]) ds4_gpu_host_free(g->stream_map_host[i]);
+        ds4_gpu_tensor_free(g->stream_map_gpu[i]);
+    }
 #ifndef __APPLE__
     m5_ssd_stage_free(g->ssd_stage_buf, g->ssd_stage_pinned);
 #else
@@ -74887,6 +74909,35 @@ static uint32_t m5_moe_rank(uint32_t il, uint32_t *n_moe_out) {
     return il < g_ds4_m5.n_blocks && il < 255u ? rank[il] : n_moe;
 }
 
+/* Flush all deferred decode D2H writebacks in the current swap_scr half to pinned RAM. */
+static bool m5_ssd_flush_deferred_d2h(ds4_m5_gpu_graph *g) {
+    if (!g || !g->ram_tier || g->d2h_cnt == 0u) return true;
+    const uint32_t half_sz = g->swap_scr_n / 2u;
+    const uint32_t half = g->d2h_half & 1u;
+    const uint32_t n = g->d2h_cnt;
+    g->ram_swap_seq++;
+    if (g->ram_slot_d2h_seq) {
+        for (uint32_t i = 0; i < n; i++) {
+            const int32_t r = g->d2h_rslot[i];
+            if (r >= 0) g->ram_slot_d2h_seq[r] = g->ram_swap_seq;
+        }
+    }
+    const bool ok = ds4_gpu_m5_expert_swap_defer_flush(
+        g->swap_scr_up, g->swap_scr_dn, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
+        half, half * half_sz, n, g->d2h_ram_up, g->d2h_ram_dn) != 0;
+    g->d2h_cnt = 0u;
+    g->d2h_half = half ^ 1u;
+    g->d2h_half_armed = false;
+    return ok;
+}
+
+static bool m5_ssd_rslot_is_deferred(const ds4_m5_gpu_graph *g, int32_t r) {
+    for (uint32_t i = 0; i < g->d2h_cnt; i++) {
+        if (g->d2h_rslot[i] == r) return true;
+    }
+    return false;
+}
+
 /* Populate GPU LRU expert cache slots for layer `il` given `top_idx[T*K]`,
  * then upload the slot indices into `g->ssd_slots_gpu`.
  * `top_idx` must already be populated in `g->ssd_top_idx_host` before calling. */
@@ -75028,6 +75079,10 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             if ((int)cnt < promote_thresh && n_h2d < g->ssd_scratch_n && n_h2d < 64u) {
                 const int32_t r = g->ram_layer_slot[(size_t)il * NE + e];
                 if (r >= 0) {
+                    if (m5_ssd_rslot_is_deferred(g, r)) {
+                        if (!m5_ssd_flush_deferred_d2h(g)) { ok = false; break; }
+                        h2d_raw_sync = 1;
+                    }
                     if (g->ram_slot_d2h_seq && g->ram_slot_d2h_seq[r] &&
                         g->ram_slot_d2h_seq[r] + 2u > g->ram_swap_seq) {
                         h2d_raw_sync = 1;
@@ -75087,8 +75142,9 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     }
 
     if (ok && n_h2d > 0 && g->ram_tier) {
-        ok = ds4_gpu_m5_expert_fill_ex(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
-                n_h2d, h2d_vslot, h2d_ram_up, h2d_ram_dn, h2d_raw_sync, 1) != 0;
+        if (h2d_raw_sync) ok = ds4_gpu_m5_stream_sync_prev_d2h() != 0;
+        ok = ok && ds4_gpu_m5_expert_fill_ex(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
+                n_h2d, h2d_vslot, h2d_ram_up, h2d_ram_dn, 0, 1) != 0;
     }
 
     if (ok && n_miss > 0 && g->ram_tier) {
@@ -75105,6 +75161,10 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
             const int32_t r = *rp;
             if (r < 0) { ok = false; break; }
             *rp = -1;
+            if (m5_ssd_rslot_is_deferred(g, r)) {
+                if (!m5_ssd_flush_deferred_d2h(g)) { ok = false; break; }
+                need_raw_sync = 1;
+            }
             if (g->ram_slot_d2h_seq && g->ram_slot_d2h_seq[r] &&
                 g->ram_slot_d2h_seq[r] + 2u > g->ram_swap_seq) {
                 need_raw_sync = 1;
@@ -75131,14 +75191,45 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
                 if (!ok) break;
             }
         }
-        if (ok && n_swap) {
+        static int defer_d2h_on = -1;
+        if (defer_d2h_on < 0) defer_d2h_on = getenv("DS4_M5_DEFER_D2H") != NULL;
+        const bool use_defer_d2h = defer_d2h_on && T <= 4u && g->swap_scr_n >= 16u;
+        if (ok && n_swap && use_defer_d2h) {
+            const uint32_t half_sz = g->swap_scr_n / 2u;
+            uint32_t done = 0;
+            while (done < n_swap && ok) {
+                if (g->d2h_cnt >= half_sz) {
+                    ok = m5_ssd_flush_deferred_d2h(g);
+                    if (!ok) break;
+                }
+                uint32_t chunk = n_swap - done;
+                if (g->d2h_cnt + chunk > half_sz) chunk = half_sz - g->d2h_cnt;
+                const uint32_t half = g->d2h_half & 1u;
+                ok = ds4_gpu_m5_expert_swap_defer_stage(
+                        g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
+                        g->swap_scr_up, g->swap_scr_dn, half, half * half_sz + g->d2h_cnt, chunk,
+                        g->swap_vslot + done, g->swap_ram_up + done, g->swap_ram_dn + done,
+                        need_raw_sync, !g->d2h_half_armed) != 0;
+                need_raw_sync = 0;
+                g->d2h_half_armed = true;
+                for (uint32_t j = 0; j < chunk; j++) {
+                    g->d2h_ram_up[g->d2h_cnt + j] = g->swap_ram_up[done + j];
+                    g->d2h_ram_dn[g->d2h_cnt + j] = g->swap_ram_dn[done + j];
+                    g->d2h_rslot[g->d2h_cnt + j]  = swap_rslots[done + j];
+                }
+                g->d2h_cnt += chunk;
+                done += chunk;
+            }
+            g->ram_swaps += n_swap;
+        } else if (ok && n_swap) {
+            if (g->d2h_cnt > 0u) ok = m5_ssd_flush_deferred_d2h(g);
             g->ram_swap_seq++;
             if (g->ram_slot_d2h_seq) {
                 for (uint32_t s_i = 0; s_i < n_swap; s_i++) {
                     g->ram_slot_d2h_seq[swap_rslots[s_i]] = g->ram_swap_seq;
                 }
             }
-            ok = ds4_gpu_m5_expert_swap_ex(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
+            ok = ok && ds4_gpu_m5_expert_swap_ex(g->ssd_up_pool, g->ssd_dn_pool, g->ssd_up_exp_bytes, g->ssd_dn_exp_bytes,
                     g->swap_scr_up, g->swap_scr_dn, g->swap_scr_n, n_swap, g->swap_vslot,
                     g->swap_ram_up, g->swap_ram_dn, need_raw_sync, 1) != 0;
             g->ram_swaps += n_swap;
@@ -75348,6 +75439,260 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     return ok;
 }
 
+typedef struct { uint16_t e; uint16_t cnt; } m5_exp_cnt;
+static int m5_exp_cnt_desc(const void *a, const void *b) {
+    const uint16_t ca = ((const m5_exp_cnt *)a)->cnt, cb = ((const m5_exp_cnt *)b)->cnt;
+    return ca < cb ? 1 : (ca > cb ? -1 : 0);
+}
+
+/* Streaming H2D-only MoE prefill for layer `il`:
+ * - VRAM-resident hotlist experts run directly from the VRAM pool via xmap (ZERO eviction).
+ * - RAM-resident experts stream H2D-ONLY into two ping-pong scratch banks (ZERO D2H, ZERO D2D)
+ *   overlapped with Mixer + Shared Expert + VRAM MoE + prior RAM micro-batches.
+ * - CPU builds compact (src1_up, dst_dn, bounds, xmap) maps in ~30 us (skips mm_ids_helper).
+ * - Final moe_down_weighted_sum_kernel sums slots 0..K-1 in exact order. */
+static bool m5_ssd_run_stream_prefill_layer(ds4_m5_gpu_graph *g, const ds4_layer_weights *l,
+                                            uint32_t il, uint32_t T, bool is_first_moe) {
+    const double t0 = m5_now_ms();
+    const uint32_t K = DS4_N_EXPERT_USED;
+    const uint32_t NE = DS4_N_EXPERT;
+    const uint32_t LD = g_ds4_m5.expert_latent_dim;
+    const uint32_t FE = DS4_N_FF_EXP;
+    const uint32_t total = T * K;
+    const int32_t *top_idx = g->ssd_top_idx_host;
+    const int32_t *layer_map = g->ssd_layer_slot + (size_t)il * NE;
+    const int32_t *ram_map = g->ram_layer_slot + (size_t)il * NE;
+    const uint32_t bank_sz = g->ssd_scratch_n / 2u;
+    const uint32_t max_rows = g->moe_h_row_cap ? g->moe_h_row_cap : total;
+    if (NE > 1024u || bank_sz == 0u) return false;
+
+    uint16_t cnt[1024];
+    memset(cnt, 0, (size_t)NE * sizeof(uint16_t));
+    uint32_t n_valid = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        const int32_t e = top_idx[i];
+        if (e >= 0 && (uint32_t)e < NE) {
+            cnt[e]++;
+            n_valid++;
+        }
+    }
+    if (n_valid == 0u) {
+        return ds4_gpu_tensor_fill_f32(g->routed_acc, 0.0f, (uint64_t)T * LD) != 0;
+    }
+
+    m5_exp_cnt vram_list[1024], ram_list[1024];
+    uint32_t n_vram = 0, n_ram = 0;
+    for (uint32_t e = 0; e < NE; e++) {
+        if (!cnt[e]) continue;
+        if (layer_map[e] >= 0) {
+            vram_list[n_vram].e = (uint16_t)e;
+            vram_list[n_vram].cnt = cnt[e];
+            n_vram++;
+        } else {
+            if (ram_map[e] < 0) return false;
+            ram_list[n_ram].e = (uint16_t)e;
+            ram_list[n_ram].cnt = cnt[e];
+            n_ram++;
+        }
+    }
+    if (n_vram > 1u) qsort(vram_list, n_vram, sizeof(m5_exp_cnt), m5_exp_cnt_desc);
+    if (n_ram > 1u) qsort(ram_list, n_ram, sizeof(m5_exp_cnt), m5_exp_cnt_desc);
+    /* Layer-wide max token count across all active experts (independent of VRAM/RAM split),
+     * so every batch selects the same mmq_x tile width -> 100% bit-identical between d0 & MTP! */
+    uint32_t layer_max_cols = 1u;
+    if (n_vram > 0u && vram_list[0].cnt > layer_max_cols) layer_max_cols = vram_list[0].cnt;
+    if (n_ram > 0u && ram_list[0].cnt > layer_max_cols) layer_max_cols = ram_list[0].cnt;
+
+    typedef struct {
+        uint32_t first_idx;
+        uint32_t n_exp;
+        uint32_t n_rows;
+        uint32_t max_cols;
+        uint64_t off_src1;
+        uint64_t off_dst;
+        uint64_t off_bounds;
+        int64_t  off_xmap;
+        uint32_t bank;
+    } m5_sbatch;
+
+    /* 4 deterministic count buckets ([33+], [17..32], [9..16], [1..8]) based purely on cnt[e]:
+     * every expert uses the exact same mmq_x regardless of VRAM/RAM split -> 100% bit-identical
+     * between d0 & MTP, while small experts run mmq_x=8/16 instead of 64! */
+    const uint32_t bk_lo[4]  = { 33u, 17u, 9u, 1u };
+    const uint32_t bk_hi[4]  = { 65535u, 32u, 16u, 8u };
+    const uint32_t bk_cap[4] = { layer_max_cols, 32u, 16u, 8u };
+    const uint32_t n_banks = (g->swap_scr_up && g->swap_scr_dn && g->swap_scr_n >= 2u * bank_sz) ? 4u : 2u;
+
+    m5_sbatch v_batches[64], r_batches[64];
+    uint32_t n_vb = 0, n_rb = 0;
+
+    for (uint32_t bk = 0; bk < 4u; bk++) {
+        uint32_t i = 0;
+        while (i < n_vram && vram_list[i].cnt > bk_hi[bk]) i++;
+        while (i < n_vram && vram_list[i].cnt >= bk_lo[bk]) {
+            if (n_vb >= 64u) return false;
+            m5_sbatch *b = &v_batches[n_vb++];
+            b->first_idx = i;
+            b->n_exp = 0;
+            b->n_rows = 0;
+            b->max_cols = bk_cap[bk];
+            while (i < n_vram && vram_list[i].cnt >= bk_lo[bk] &&
+                   (b->n_exp == 0u || b->n_rows + vram_list[i].cnt <= max_rows)) {
+                b->n_rows += vram_list[i].cnt;
+                b->n_exp++;
+                i++;
+            }
+        }
+    }
+    for (uint32_t bk = 0; bk < 4u; bk++) {
+        uint32_t i = 0;
+        while (i < n_ram && ram_list[i].cnt > bk_hi[bk]) i++;
+        while (i < n_ram && ram_list[i].cnt >= bk_lo[bk]) {
+            if (n_rb >= 64u) return false;
+            m5_sbatch *b = &r_batches[n_rb++];
+            b->first_idx = i;
+            b->n_exp = 0;
+            b->n_rows = 0;
+            b->max_cols = bk_cap[bk];
+            while (i < n_ram && ram_list[i].cnt >= bk_lo[bk] && b->n_exp < bank_sz &&
+                   (b->n_exp == 0u || b->n_rows + ram_list[i].cnt <= max_rows)) {
+                b->n_rows += ram_list[i].cnt;
+                b->n_exp++;
+                i++;
+            }
+            b->bank = g->stream_bank_seq++ % n_banks;
+        }
+    }
+
+    const uint32_t ring = g->stream_map_ring++ & 3u;
+    int32_t *map_h = g->stream_map_host[ring];
+    ds4_gpu_tensor *map_g = g->stream_map_gpu[ring];
+    if (!map_h || !map_g) return false;
+
+    uint32_t cursor[1024];
+    uint64_t row_off = 0;
+    uint64_t meta_off = (uint64_t)n_valid * 2u;
+
+    for (uint32_t bi = 0; bi < n_vb; bi++) {
+        m5_sbatch *b = &v_batches[bi];
+        b->off_src1 = row_off;
+        b->off_dst  = (uint64_t)n_valid + row_off;
+        b->off_bounds = meta_off;
+        int32_t *bnd = map_h + meta_off;
+        meta_off += (uint64_t)b->n_exp + 1u;
+        b->off_xmap = (int64_t)meta_off;
+        int32_t *xm = map_h + meta_off;
+        meta_off += (uint64_t)b->n_exp;
+        if (meta_off > g->stream_map_cap) return false;
+        uint32_t acc = 0;
+        for (uint32_t j = 0; j < b->n_exp; j++) {
+            const uint32_t e = vram_list[b->first_idx + j].e;
+            bnd[j] = (int32_t)acc;
+            xm[j] = layer_map[e];
+            cursor[e] = (uint32_t)row_off + acc;
+            acc += vram_list[b->first_idx + j].cnt;
+        }
+        bnd[b->n_exp] = (int32_t)acc;
+        row_off += acc;
+    }
+    for (uint32_t bi = 0; bi < n_rb; bi++) {
+        m5_sbatch *b = &r_batches[bi];
+        b->off_src1 = row_off;
+        b->off_dst  = (uint64_t)n_valid + row_off;
+        b->off_bounds = meta_off;
+        b->off_xmap = -1;
+        int32_t *bnd = map_h + meta_off;
+        meta_off += (uint64_t)b->n_exp + 1u;
+        if (meta_off > g->stream_map_cap) return false;
+        uint32_t acc = 0;
+        for (uint32_t j = 0; j < b->n_exp; j++) {
+            const uint32_t e = ram_list[b->first_idx + j].e;
+            bnd[j] = (int32_t)acc;
+            cursor[e] = (uint32_t)row_off + acc;
+            acc += ram_list[b->first_idx + j].cnt;
+        }
+        bnd[b->n_exp] = (int32_t)acc;
+        row_off += acc;
+    }
+
+    for (uint32_t i = 0; i < total; i++) {
+        const int32_t e = top_idx[i];
+        if (e < 0 || (uint32_t)e >= NE) continue;
+        const uint32_t p = cursor[e]++;
+        map_h[p] = (int32_t)(i / K);
+        map_h[n_valid + p] = (int32_t)i;
+    }
+
+    bool ok = ds4_gpu_m5_stream_map_upload(map_g, map_h, meta_off * sizeof(int32_t)) != 0;
+    if (ok && is_first_moe) {
+        if (g->d2h_cnt > 0u) ok = m5_ssd_flush_deferred_d2h(g);
+        if (ok && n_rb > 0u) ok = ds4_gpu_m5_stream_sync_prev_d2h() != 0;
+    }
+
+    /* Enqueue H2D for RAM batch rb into its ping-pong scratch bank (banks 0..1 in ssd_scratch,
+     * banks 2..3 in swap_scr -> up to 96 slots prefetched across Mixer + Shared + VRAM MoE!). */
+    void *h2d_up[128], *h2d_dn[128];
+    const uint64_t ub = g->ssd_up_exp_bytes, db = g->ssd_dn_exp_bytes;
+    const uint32_t cache_n = g->ssd_cache_slots;
+
+#define M5_BANK_UP(BK) ((BK) < 2u ? g->ssd_up_pool : g->swap_scr_up)
+#define M5_BANK_DN(BK) ((BK) < 2u ? g->ssd_dn_pool : g->swap_scr_dn)
+#define M5_BANK_SLOT0(BK) ((BK) < 2u ? (cache_n + (BK) * bank_sz) : (((BK) - 2u) * bank_sz))
+
+#define M5_ENQUEUE_RAM_BATCH(RB_IDX) do { \
+        const m5_sbatch *_rb = &r_batches[(RB_IDX)]; \
+        for (uint32_t _j = 0; _j < _rb->n_exp; _j++) { \
+            const int32_t _r = ram_map[ram_list[_rb->first_idx + _j].e]; \
+            h2d_up[_j] = g->ram_up_chunk[(uint32_t)_r / g->ram_chunk_slots] + \
+                         (uint64_t)((uint32_t)_r % g->ram_chunk_slots) * ub; \
+            h2d_dn[_j] = g->ram_dn_chunk[(uint32_t)_r / g->ram_chunk_slots] + \
+                         (uint64_t)((uint32_t)_r % g->ram_chunk_slots) * db; \
+        } \
+        ok = ok && ds4_gpu_m5_stream_bank_h2d(M5_BANK_UP(_rb->bank), M5_BANK_DN(_rb->bank), ub, db, \
+                _rb->bank, M5_BANK_SLOT0(_rb->bank), _rb->n_exp, h2d_up, h2d_dn) != 0; \
+    } while (0)
+
+    /* Kick off H2D of up to n_banks (4) RAM batches immediately to overlap Mixer+Shared+VRAM MoE! */
+    for (uint32_t pre = 0; pre < n_banks && pre < n_rb && ok; pre++) {
+        M5_ENQUEUE_RAM_BATCH(pre);
+    }
+
+    /* Run all VRAM-resident hotlist experts first (zero PCIe wait!) */
+    for (uint32_t bi = 0; bi < n_vb && ok; bi++) {
+        const m5_sbatch *b = &v_batches[bi];
+        ok = ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent, g->ssd_up_pool, g->ssd_dn_pool,
+                0u, l->ffn_up_exps->type, map_g, b->off_src1, b->off_dst, b->off_bounds, b->off_xmap,
+                b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
+    }
+
+    /* Stream remaining RAM batches through the ping-pong scratch banks */
+    for (uint32_t rb = 0; rb < n_rb && ok; rb++) {
+        const m5_sbatch *b = &r_batches[rb];
+        ok = ok && ds4_gpu_m5_stream_bank_wait_h2d(b->bank) != 0;
+        ok = ok && ds4_gpu_m5_moe_batch_up_dn_tensor(g->moe_h, g->latent,
+                M5_BANK_UP(b->bank), M5_BANK_DN(b->bank),
+                M5_BANK_SLOT0(b->bank), l->ffn_up_exps->type, map_g,
+                b->off_src1, b->off_dst, b->off_bounds, -1,
+                b->n_rows, b->n_exp, b->max_cols, total, LD, FE, g_ds4_m5.sqrelu_clamp) != 0;
+        ok = ok && ds4_gpu_m5_stream_bank_mark_comp(b->bank) != 0;
+        if (ok && rb + n_banks < n_rb) {
+            M5_ENQUEUE_RAM_BATCH(rb + n_banks);
+        }
+    }
+#undef M5_ENQUEUE_RAM_BATCH
+#undef M5_BANK_UP
+#undef M5_BANK_DN
+#undef M5_BANK_SLOT0
+
+    if (ok) {
+        ok = ds4_gpu_m5_moe_down_weighted_sum_scratch_tensor(g->routed_acc, g->top_idx, g->top_w, T, K, LD) != 0;
+    }
+    g->ssd_misses += n_ram;
+    g->ssd_hits += (total > n_ram ? (total - n_ram) : 0u);
+    g->ssd_io_ms += (m5_now_ms() - t0);
+    return ok;
+}
+
 /* ---------------- RAM expert tier ---------------- */
 typedef struct {
     int      fd;
@@ -75448,7 +75793,13 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
     }
     free(seen);
     if (g->ssd_n_slots > n_keys) g->ssd_n_slots = n_keys;
-    g->ssd_scratch_n = (g->ssd_n_slots > 128u && getenv("DS4_M5_NO_H2D_SCRATCH") == NULL) ? 48u : 0u;
+    {
+        const char *se = getenv("DS4_M5_SCRATCH_SLOTS");
+        uint32_t scr = (se && atoi(se) > 0) ? (uint32_t)atoi(se) : 48u;
+        scr &= ~1u; /* even for 2 ping-pong streaming banks */
+        if (scr > 128u) scr = 128u;
+        g->ssd_scratch_n = (g->ssd_n_slots > 128u && getenv("DS4_M5_NO_H2D_SCRATCH") == NULL) ? scr : 0u;
+    }
     g->ssd_cache_slots = g->ssd_n_slots - g->ssd_scratch_n;
     /* When MTP is active and hotlist has 0 MTP keys, pre-seed MTP experts into the
      * coldest tail of VRAM cache to avoid cold-start draft misses. */
@@ -75546,14 +75897,23 @@ static bool m5_ram_tier_init(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_
 #endif
         g->host_embd_stage = ds4_gpu_host_alloc((uint64_t)16u * g_ds4_m5.wide_residual_count * DS4_N_EMBD * sizeof(float));
         if (!g->host_embd_stage) return false;
+        g->host_embd_chunk = ds4_gpu_host_alloc((uint64_t)T * DS4_N_EMBD * sizeof(float));
+        if (!g->host_embd_chunk) return false;
     }
-    g->swap_scr_n = 16;
+    /* 48 slots = 2 halves of 24 for deferred decode D2H AND banks 2..3 of 4-bank streaming prefill */
+    g->swap_scr_n = (g->ssd_scratch_n >= 48u) ? 48u : 16u;
     g->swap_scr_up = ds4_gpu_tensor_alloc((uint64_t)g->swap_scr_n * g->ssd_up_exp_bytes);
     g->swap_scr_dn = ds4_gpu_tensor_alloc((uint64_t)g->swap_scr_n * g->ssd_dn_exp_bytes);
     g->swap_vslot = xmalloc((size_t)T * K * sizeof(int32_t));
     g->swap_ram_up = xmalloc((size_t)T * K * sizeof(void *));
     g->swap_ram_dn = xmalloc((size_t)T * K * sizeof(void *));
     if (!g->swap_scr_up || !g->swap_scr_dn) return false;
+    g->stream_map_cap = (uint64_t)T * K * 2u + (uint64_t)NE * 4u + 256u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        g->stream_map_host[i] = ds4_gpu_host_alloc(g->stream_map_cap * sizeof(int32_t));
+        g->stream_map_gpu[i]  = m5_alloc_i32(g->stream_map_cap);
+        if (!g->stream_map_host[i] || !g->stream_map_gpu[i]) return false;
+    }
     g->ram_tier = true;
     const double ram_gib = (double)g->ram_n_slots * (double)(g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes) / 1073741824.0;
     const double vram_gib = (double)g->ssd_n_slots * (double)(g->ssd_up_exp_bytes + g->ssd_dn_exp_bytes) / 1073741824.0;
@@ -75739,15 +76099,33 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     g->q_buf         = m5_alloc_f32(T * MAX_Q);
     g->k_buf         = m5_alloc_f32(T * MAX_K);
     g->v_buf         = m5_alloc_f32(T * MAX_V);
-    g->q_conv        = m5_alloc_f32(T * QK_DIM);
-    g->k_conv        = m5_alloc_f32(T * NH * QK_DIM);
-    g->v_conv        = m5_alloc_f32(T * NH * V_DIM);
+    g->q_conv        = m5_alloc_f32(T * (QK_DIM > E ? QK_DIM : E));
+    {
+        /* Disjoint lifetimes: GDP (k_conv + v_conv), FFN (ffn_h), and Attn DSA (idx_qi/ki/wi/sel)
+         * never overlap, so alias them onto one backing buffer (saves ~150+ MiB at T=2048). */
+        const uint64_t kv_conv_dim = NH * QK_DIM + NH * V_DIM;
+        const uint64_t dsa_sub_dim = g_ds4_m5.dsa_n_head > 0
+            ? ((uint64_t)g_ds4_m5.dsa_n_head * g_ds4_m5.dsa_head_dim + g_ds4_m5.dsa_head_dim +
+               g_ds4_m5.dsa_n_head + g_ds4_m5.dsa_top_k + 64u)
+            : 0u;
+        uint64_t pool_dim = kv_conv_dim > MAX_FF ? kv_conv_dim : MAX_FF;
+        if (dsa_sub_dim > pool_dim) pool_dim = dsa_sub_dim;
+        g->kv_conv_ffn_pool = m5_alloc_f32(T * pool_dim);
+        g->k_conv = g->kv_conv_ffn_pool ? ds4_gpu_tensor_view(g->kv_conv_ffn_pool, 0,
+                        T * NH * QK_DIM * sizeof(float)) : NULL;
+        g->v_conv = g->kv_conv_ffn_pool ? ds4_gpu_tensor_view(g->kv_conv_ffn_pool,
+                        T * NH * QK_DIM * sizeof(float), T * NH * V_DIM * sizeof(float)) : NULL;
+        g->ffn_h  = g->kv_conv_ffn_pool ? ds4_gpu_tensor_view(g->kv_conv_ffn_pool, 0,
+                        T * MAX_FF * sizeof(float)) : NULL;
+    }
     g->dec_buf       = m5_alloc_f32(T * g_ds4_m5.gdp_v_head);
     g->beta_buf      = m5_alloc_f32(T * NH * g_ds4_m5.gdp_v_head);
     g->gate_buf      = m5_alloc_f32(T * V_DIM);
     g->o_buf         = m5_alloc_f32(T * MAX_O);
-    g->normed_o      = m5_alloc_f32(T * V_DIM);
-    g->ffn_h         = m5_alloc_f32(T * MAX_FF);
+    /* normed_o is only used in GDP after q_buf is consumed by conv1d_silu */
+    g->normed_o      = (g->q_buf && MAX_Q >= V_DIM)
+                       ? ds4_gpu_tensor_view(g->q_buf, 0, T * V_DIM * sizeof(float))
+                       : m5_alloc_f32(T * V_DIM);
     g->router_logits = m5_alloc_f32(T * NE);
     g->top_idx       = m5_alloc_i32(T * K);
     g->top_w         = m5_alloc_f32(T * K);
@@ -75756,7 +76134,15 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
     g->latent        = m5_alloc_f32(T * LD);
     g->routed_acc    = m5_alloc_f32(T * LD);
     g->routed_norm   = m5_alloc_f32(T * LD);
-    g->moe_h         = m5_alloc_f32(T * K * FE);
+    {
+        const bool stream_cap_moe_h = g->ssd_streaming &&
+            getenv("DS4_M5_RAM_TIER") && atoi(getenv("DS4_M5_RAM_TIER")) > 0 &&
+            getenv("DS4_M5_NO_STREAM_PREFILL") == NULL;
+        const uint64_t cap_r = (T > 1024u) ? 5120u : 10240u;
+        const uint64_t moe_h_rows = (stream_cap_moe_h && T * K > cap_r) ? cap_r : (T * K);
+        g->moe_h_row_cap = (uint32_t)moe_h_rows;
+        g->moe_h = m5_alloc_f32(moe_h_rows * FE);
+    }
     g->logits        = m5_alloc_f32((uint64_t)logit_rows * V);
     g->argmax_id     = m5_alloc_i32(logit_rows < 2u ? 2u : logit_rows);
     g->d_pos0        = m5_alloc_i32(1);
@@ -75825,15 +76211,23 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
 
     if (ok && g_ds4_m5.dsa_n_head > 0) {
         const uint64_t IH = g_ds4_m5.dsa_n_head, ID = g_ds4_m5.dsa_head_dim;
-        g->idx_qin    = m5_alloc_f32(T * E);
-        g->idx_qi     = m5_alloc_f32(T * IH * ID);
-        g->idx_ki_raw = m5_alloc_f32(T * ID);
-        g->idx_wi     = m5_alloc_f32(T * IH);
+        /* Alias DSA scratch onto disjoint GDP conv buffers (saves ~46 MiB at T=2048) */
+        g->idx_qin = ds4_gpu_tensor_view(g->q_conv, 0, T * E * sizeof(float));
+        uint64_t off = 0;
+        const uint64_t b_qi  = ((T * IH * ID * sizeof(float) + 255u) & ~255ull);
+        const uint64_t b_ki  = ((T * ID * sizeof(float) + 255u) & ~255ull);
+        const uint64_t b_wi  = ((T * IH * sizeof(float) + 255u) & ~255ull);
+        const uint64_t b_sel = ((T * g_ds4_m5.dsa_top_k * sizeof(int32_t) + 255u) & ~255ull);
+        g->idx_qi     = ds4_gpu_tensor_view(g->kv_conv_ffn_pool, off, T * IH * ID * sizeof(float)); off += b_qi;
+        g->idx_ki_raw = ds4_gpu_tensor_view(g->kv_conv_ffn_pool, off, T * ID * sizeof(float)); off += b_ki;
+        g->idx_wi     = ds4_gpu_tensor_view(g->kv_conv_ffn_pool, off, T * IH * sizeof(float)); off += b_wi;
+        g->idx_sel    = ds4_gpu_tensor_view(g->kv_conv_ffn_pool, off, T * g_ds4_m5.dsa_top_k * sizeof(int32_t)); off += b_sel;
+        (void)off;
         {
             /* DSA scores are produced in token sub-chunks (see ds4_gpu_m5_dsa_select_tensor),
              * so the buffer only needs sub x ctx floats, independent of the prefill chunk. */
             const char *mb_env = getenv("DS4_M5_DSA_SCORES_MB");
-            const uint64_t mb = (mb_env && atoi(mb_env) > 0) ? (uint64_t)atoi(mb_env) : 128u;
+            const uint64_t mb = (mb_env && atoi(mb_env) > 0) ? (uint64_t)atoi(mb_env) : 64u;
             uint64_t sub = (mb * 1024u * 1024u) / ((uint64_t)(ctx_cap ? ctx_cap : 1u) * sizeof(float));
             if (sub < 1u) sub = 1u;
             if (sub > T) sub = T;
@@ -75841,7 +76235,6 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
             fprintf(stderr, "ds4: Mistral 5 graph: prefill chunk T=%u, ctx=%u, DSA score sub-chunk=%llu tokens\n",
                     (unsigned)T, (unsigned)ctx_cap, (unsigned long long)sub);
         }
-        g->idx_sel    = m5_alloc_i32(T * g_ds4_m5.dsa_top_k);
         ok = ok && g->idx_qin && g->idx_qi && g->idx_ki_raw && g->idx_wi && g->idx_scores && g->idx_sel;
     }
 
@@ -76001,17 +76394,34 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
         free(R_host);
         if (!ok) return false;
     } else if (use_host_embd) {
-        const uint64_t rbytes = (uint64_t)T * WR * E * sizeof(float);
-        float *R_host = (T <= 16u && g->host_embd_stage) ? g->host_embd_stage : xmalloc((size_t)rbytes);
-        for (uint32_t i = 0; i < T; i++) {
-            float *dst0 = R_host + (size_t)i * WR * E;
-            const uint64_t tid = (tokens[i] >= 0 && (uint64_t)tokens[i] < V) ? (uint64_t)tokens[i] : 0u;
-            m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, dst0);
-            for (uint32_t s = 1; s < WR; s++) memcpy(dst0 + (size_t)s * E, dst0, E * sizeof(float));
-        }
-        if (R_host == g->host_embd_stage) {
+        if (T <= 16u && g->host_embd_stage) {
+            const uint64_t rbytes = (uint64_t)T * WR * E * sizeof(float);
+            float *R_host = g->host_embd_stage;
+            for (uint32_t i = 0; i < T; i++) {
+                float *dst0 = R_host + (size_t)i * WR * E;
+                const uint64_t tid = (tokens[i] >= 0 && (uint64_t)tokens[i] < V) ? (uint64_t)tokens[i] : 0u;
+                m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, dst0);
+                for (uint32_t s = 1; s < WR; s++) memcpy(dst0 + (size_t)s * E, dst0, E * sizeof(float));
+            }
             ok = ds4_gpu_tensor_write_async(g->R, 0, R_host, rbytes) != 0;
+        } else if (g->host_embd_chunk) {
+            /* Prefill fast path: dequantize 1x into pinned host_embd_chunk (24 MiB @ T=2048),
+             * upload 1x asynchronously at 24 GB/s (1 ms vs 60 ms unpinned 4x), replicate on GPU! */
+            for (uint32_t i = 0; i < T; i++) {
+                const uint64_t tid = (tokens[i] >= 0 && (uint64_t)tokens[i] < V) ? (uint64_t)tokens[i] : 0u;
+                m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, g->host_embd_chunk + (size_t)i * E);
+            }
+            ok = ds4_gpu_tensor_write_async(g->u, 0, g->host_embd_chunk, (uint64_t)T * E * sizeof(float)) != 0;
+            if (ok) ok = ds4_gpu_m5_replicate_wr_tensor(g->R, g->u, T, E, WR) != 0;
         } else {
+            const uint64_t rbytes = (uint64_t)T * WR * E * sizeof(float);
+            float *R_host = xmalloc((size_t)rbytes);
+            for (uint32_t i = 0; i < T; i++) {
+                float *dst0 = R_host + (size_t)i * WR * E;
+                const uint64_t tid = (tokens[i] >= 0 && (uint64_t)tokens[i] < V) ? (uint64_t)tokens[i] : 0u;
+                m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, dst0);
+                for (uint32_t s = 1; s < WR; s++) memcpy(dst0 + (size_t)s * E, dst0, E * sizeof(float));
+            }
             ok = ds4_gpu_tensor_write(g->R, 0, R_host, rbytes) != 0;
             free(R_host);
         }
@@ -76123,6 +76533,13 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
     static int async_pipe_off = -1;
     if (async_pipe_off < 0) async_pipe_off = getenv("DS4_M5_NO_ASYNC_PIPE") != NULL;
     const bool async_pipe = g->ssd_streaming && g->ram_tier && !async_pipe_off;
+    static int stream_prefill_off = -1;
+    if (stream_prefill_off < 0) stream_prefill_off = getenv("DS4_M5_NO_STREAM_PREFILL") != NULL;
+    const bool use_stream_prefill = !stream_prefill_off && g->ssd_streaming && g->ram_tier &&
+                                    g->tp_world <= 1u && !seg_mode && T >= 64u && g->ssd_scratch_n >= 16u;
+    bool stream_first_moe = true;
+    uint32_t last_moe_il = 0;
+    for (uint32_t i = 0; i < g_ds4_m5.n_blocks; i++) if (ds4_m5_is_moe(i)) last_moe_il = i;
 
     for (uint32_t il = 0; il < g_ds4_m5.n_blocks && (ok || seg_skip); il++) {
         const ds4_layer_weights *l = &w->layer[il];
@@ -76274,7 +76691,14 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                     ok = ds4_gpu_m5_wait_top_idx() != 0;
                     g->ssd_wait_ms += (m5_now_ms() - tw0);
                 }
+                if (ok && use_stream_prefill && l->ffn_up_exps->type == 11u && l->ffn_down_exps->type == 11u) {
+                    ok = m5_ssd_run_stream_prefill_layer(g, l, il, T, stream_first_moe);
+                    stream_first_moe = false;
+                } else {
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T, seg_mode);
+                if (ok && il == last_moe_il && g->d2h_cnt > 0u) {
+                    ok = m5_ssd_flush_deferred_d2h(g);
+                }
                 M5_SEG_BEGIN();
                 if (ok && g->ssd_xmap_ready) {
                     /* Prefill: MMQ grid over the layer's NE experts (ids = router ids),
@@ -76298,6 +76722,7 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                             g->ssd_slots_gpu, g->top_w, g->ssd_dn_pool, l->ffn_down_exps->type,
                             T, g->ssd_n_slots, K, FE, LD);
                     if (g->ssd_umap_ready) ds4_gpu_m5_set_moe_umap(NULL, 0);
+                }
                 }
             } else if (g->tp_world == 2u) {
                 const uint32_t low = NE / 2u;
@@ -76368,14 +76793,20 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
         }
         if (ok && N > 0u) {
             if (use_host_embd) {
-                float *e_host = xmalloc((size_t)N * E * sizeof(float));
-                for (uint32_t i = 0; i < N; i++) {
-                    const int tk = tokens[tok_start + i];
-                    const uint64_t tid = (tk >= 0 && (uint64_t)tk < V) ? (uint64_t)tk : 0u;
-                    m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, e_host + (size_t)i * E);
+                if (g->host_embd_chunk && T > 16u) {
+                    /* Already dequantized into pinned host_embd_chunk at chunk start! */
+                    ok = ds4_gpu_tensor_write_async(g->u, 0, g->host_embd_chunk + (size_t)tok_start * E,
+                            (uint64_t)N * E * sizeof(float)) != 0;
+                } else {
+                    float *e_host = xmalloc((size_t)N * E * sizeof(float));
+                    for (uint32_t i = 0; i < N; i++) {
+                        const int tk = tokens[tok_start + i];
+                        const uint64_t tid = (tk >= 0 && (uint64_t)tk < V) ? (uint64_t)tk : 0u;
+                        m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, e_host + (size_t)i * E);
+                    }
+                    ok = ds4_gpu_tensor_write(g->u, 0, e_host, (uint64_t)N * E * sizeof(float)) != 0;
+                    free(e_host);
                 }
-                ok = ds4_gpu_tensor_write(g->u, 0, e_host, (uint64_t)N * E * sizeof(float)) != 0;
-                free(e_host);
             } else {
                 ds4_gpu_tensor *tok_v = tok_start ? ds4_gpu_tensor_view(g->token_ids,
                         (uint64_t)tok_start * sizeof(int32_t), (uint64_t)N * sizeof(int32_t)) : NULL;
@@ -76806,6 +77237,7 @@ static bool m5_graph_mtp_predict_src(ds4_m5_gpu_graph *g, const ds4_model *m, co
                     mtp_l.ffn_up_exps = w->m5_mtp_up_exps;
                     mtp_l.ffn_down_exps = w->m5_mtp_down_exps;
                     ok = m5_ssd_prepare_layer_from_host(g, &mtp_l, g_ds4_m5.n_blocks, 1, mtp_seg_mode);
+                    if (ok && g->d2h_cnt > 0u) ok = m5_ssd_flush_deferred_d2h(g);
                 }
                 MTP_SEG_BEGIN();
                 if (ok && g->ssd_umap_ready) ds4_gpu_m5_set_moe_umap(g->ssd_slots_gpu, (uint64_t)g->ssd_t_cap * K);

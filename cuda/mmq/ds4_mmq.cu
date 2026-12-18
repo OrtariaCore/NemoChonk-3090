@@ -1225,7 +1225,11 @@ int ds4_mmq_dense_impl(
         fprintf(stderr, "%s: mul_mat_q_case launch failed: %s\n", tag, cudaGetErrorString(err));
         return -3;
     }
-    ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
+    static int sanitize_q8_env = -1;
+    if (sanitize_q8_env < 0) sanitize_q8_env = getenv("DS4_MMQ_SANITIZE") != NULL;
+    if (type != GGML_TYPE_Q8_0 || sanitize_q8_env) {
+        ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)N, stream);
+    }
     return 0;
 }
 
@@ -1747,6 +1751,115 @@ int ds4_mmq_moe_impl(
     }
     if (sanitize_out) {
         ds4_mmq_sanitize_f32(out_f32, (uint64_t)M * (uint64_t)ne_get_rows, stream);
+    }
+    return 0;
+}
+
+template <ggml_type type>
+int ds4_mmq_moe_precomputed_impl(
+        const char    * tag,
+        const void    * W,
+        const float   * X_f32,
+        const int32_t * ids_src1,
+        const int32_t * ids_dst,
+        const int32_t * expert_bounds,
+        float         * out_f32,
+        int             M,
+        int             K,
+        int             n_rows,
+        int             n_experts,
+        int             ncols_max,
+        const int32_t * xmap,
+        cudaStream_t    stream) {
+    if (!W || !X_f32 || !ids_dst || !expert_bounds || !out_f32) return -1;
+    if (M <= 0 || K <= 0 || n_rows <= 0 || n_experts <= 0 || (K % 256) != 0) return -1;
+
+    const int dev = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[dev].cc;
+    if (!ds4_mmq_k_tile_supported<type>(tag, K, cc)) return -1;
+
+    ggml_backend_cuda_context * ctx = get_ctx_for_device(dev);
+    if (!ctx) return -1;
+    ds4_pool_set_stream(stream);
+
+    const int64_t ne_get_rows = (int64_t)n_rows;
+    const int64_t ne00        = (int64_t)K;
+    const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
+    const int64_t blck        = ggml_blck_size(type);
+    const int64_t s01         = (int64_t)K / blck;
+    const int64_t s02         = (int64_t)M * s01;
+
+    const size_t y_block_size       = sizeof(block_q8_1_mmq);
+    const size_t y_values_per_block = 4 * QK8_1;
+    const size_t nbytes_src1_q8_1   =
+        ne_get_rows * ne10_padded * y_block_size / y_values_per_block +
+        get_mmq_x_max_host(cc) * sizeof(block_q8_1_mmq);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx->pool(), nbytes_src1_q8_1);
+    ybuf_memset(src1_q8_1.get(), nbytes_src1_q8_1, stream);
+
+    const int64_t s11_src = (int64_t)K;
+    const int64_t s12_src = (int64_t)K;
+    const int64_t s13_src = (int64_t)K * ne_get_rows;
+    quantize_mmq_q8_1_cuda(
+        X_f32, ids_src1, (void *)src1_q8_1.get(),
+        type, /*ne00=*/K, s11_src, s12_src, s13_src,
+        /*ne0=*/ne10_padded, /*ne1=*/ne_get_rows, /*ne2=*/1, /*ne3=*/1,
+        stream);
+
+    const int64_t s1      = (int64_t)M;
+    const int64_t s12_mmq = ne10_padded * y_block_size / (y_values_per_block * sizeof(int));
+    const int64_t s13_mmq = ne_get_rows * s12_mmq;
+
+    /* Deterministic per-expert K-reduction (no cross-SM stream-K split): guarantees
+     * bit-identical prefill output regardless of VRAM/RAM expert partition or batch size,
+     * and avoids mul_mat_q_stream_k_fixup overhead on compact streaming batches. */
+    const bool use_stream_k = getenv("DS4_MMQ_STREAM_K_PRECOMP") != NULL;
+
+    int64_t moe_ncols_max = ncols_max > 0 ? (int64_t)ncols_max : ne_get_rows;
+    if (moe_ncols_max > ne_get_rows) moe_ncols_max = ne_get_rows;
+
+    const mmq_args args = {
+        /*x=*/(const char *)W,
+        /*type_x=*/type,
+        /*y=*/(const int *)src1_q8_1.get(),
+        /*ids_dst=*/ids_dst,
+        /*expert_bounds=*/expert_bounds,
+        /*dst=*/out_f32,
+        /*ncols_x=*/ne00,
+        /*nrows_x=*/(int64_t)M,
+        /*ncols_dst=*/ne_get_rows,
+        /*stride_row_x=*/s01,
+        /*ncols_y=*/ne_get_rows,
+        /*nrows_dst=*/s1,
+        /*nchannels_x=*/(int64_t)n_experts,
+        /*nchannels_y=*/(int64_t)n_experts,
+        /*stride_channel_x=*/s02,
+        /*stride_channel_y=*/s12_mmq,
+        /*stride_channel_dst=*/(int64_t)0,
+        /*nsamples_x=*/1,
+        /*nsamples_y=*/1,
+        /*stride_sample_x=*/0,
+        /*stride_sample_y=*/s13_mmq,
+        /*stride_sample_dst=*/0,
+        /*use_stream_k=*/use_stream_k,
+        /*ncols_max=*/moe_ncols_max,
+        /*x_soa=*/nullptr,
+        /*soa_blocks=*/0,
+    };
+
+    if (xmap) {
+        (void)cudaMemcpyToSymbolAsync(ds4_mmq_xmap_dev, &xmap, sizeof(xmap), 0, cudaMemcpyHostToDevice, stream);
+    }
+    mul_mat_q_case<type>(*ctx, args, stream);
+    if (xmap) {
+        const int32_t *np = nullptr;
+        (void)cudaMemcpyToSymbolAsync(ds4_mmq_xmap_dev, &np, sizeof(np), 0, cudaMemcpyHostToDevice, stream);
+    }
+
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "%s: mul_mat_q_case failed: %s\n", tag, cudaGetErrorString(err));
+        return -4;
     }
     return 0;
 }
@@ -2528,6 +2641,16 @@ extern "C" int ds4_mmq_q3_K_moe(
         cudaStream_t stream) {
     return ds4_mmq_moe_impl<GGML_TYPE_Q3_K>("ds4_mmq_q3_K_moe", W, X, ids, out, M, K,
                                             n_tokens, n_experts, n_expert_used, stream);
+}
+
+extern "C" int ds4_mmq_q3_K_moe_precomputed(
+        const void * W, const float * X, const int32_t * ids_src1,
+        const int32_t * ids_dst, const int32_t * expert_bounds, float * out,
+        int M, int K, int n_rows, int n_experts, int ncols_max,
+        const int32_t * xmap, cudaStream_t stream) {
+    return ds4_mmq_moe_precomputed_impl<GGML_TYPE_Q3_K>(
+        "ds4_mmq_q3_K_moe_precomputed", W, X, ids_src1, ids_dst, expert_bounds,
+        out, M, K, n_rows, n_experts, ncols_max, xmap, stream);
 }
 
 extern "C" int ds4_mmq_mxfp4_moe(

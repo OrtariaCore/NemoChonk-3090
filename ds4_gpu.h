@@ -124,6 +124,37 @@ int ds4_gpu_m5_expert_fill_ex(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                               uint32_t n, const int32_t *vslot,
                               void *const *ram_up, void *const *ram_dn,
                               int need_raw_sync, int defer_compute_wait);
+int ds4_gpu_m5_stream_sync_prev_d2h(void);
+int ds4_gpu_m5_stream_bank_h2d(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                               uint64_t up_bytes, uint64_t dn_bytes,
+                               uint32_t bank_id, uint32_t bank_slot0, uint32_t n,
+                               void *const *ram_up, void *const *ram_dn);
+int ds4_gpu_m5_stream_bank_wait_h2d(uint32_t bank_id);
+int ds4_gpu_m5_stream_bank_mark_comp(uint32_t bank_id);
+int ds4_gpu_m5_stream_map_upload(ds4_gpu_tensor *dev_buf, const void *host_pinned, uint64_t bytes);
+int ds4_gpu_m5_expert_swap_defer_stage(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
+                                       uint64_t up_bytes, uint64_t dn_bytes,
+                                       ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn,
+                                       uint32_t half_id, uint32_t scr_slot0, uint32_t n,
+                                       const int32_t *vslot, void *const *ram_up, void *const *ram_dn,
+                                       int need_raw_sync, int wait_half_free);
+int ds4_gpu_m5_expert_swap_defer_flush(ds4_gpu_tensor *scr_up, ds4_gpu_tensor *scr_dn,
+                                       uint64_t up_bytes, uint64_t dn_bytes,
+                                       uint32_t half_id, uint32_t scr_slot0, uint32_t n,
+                                       void *const *ram_up, void *const *ram_dn);
+int ds4_gpu_m5_replicate_wr_tensor(ds4_gpu_tensor *R_out, const ds4_gpu_tensor *emb_in,
+                                   uint32_t n_tokens, uint32_t n_embd, uint32_t n_wr);
+int ds4_gpu_m5_moe_batch_up_dn_tensor(
+        ds4_gpu_tensor *moe_h, const ds4_gpu_tensor *latent,
+        const ds4_gpu_tensor *w_up_pool, const ds4_gpu_tensor *w_dn_pool,
+        uint32_t slot_base, uint32_t weight_type,
+        const ds4_gpu_tensor *map_gpu,
+        uint64_t off_src1_up, uint64_t off_dst_dn, uint64_t off_bounds, int64_t off_xmap,
+        uint32_t n_rows, uint32_t n_experts, uint32_t ncols_max, uint32_t total_tk,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale);
+int ds4_gpu_m5_moe_down_weighted_sum_scratch_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *top_idx, const ds4_gpu_tensor *top_w,
+        uint32_t n_tokens, uint32_t top_k, uint32_t latent_dim);
 int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes);
 int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
                           const ds4_gpu_tensor *src, uint64_t src_offset,
