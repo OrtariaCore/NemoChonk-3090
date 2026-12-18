@@ -3307,6 +3307,15 @@ extern "C" int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint
     return ok;
 }
 
+extern "C" int ds4_gpu_host_register(void *ptr, uint64_t bytes) {
+    if (!ptr || !bytes) return 0;
+    return cuda_ok(cudaHostRegister(ptr, (size_t)bytes, cudaHostRegisterDefault), "host register");
+}
+
+extern "C" void ds4_gpu_host_unregister(void *ptr) {
+    if (ptr) (void)cudaHostUnregister(ptr);
+}
+
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
     int d = ds4_tensor_device_idx(tensor);

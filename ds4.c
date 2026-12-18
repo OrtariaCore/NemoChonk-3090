@@ -64862,6 +64862,7 @@ typedef struct {
     int32_t        *ssd_top_idx_host;
     int32_t        *ssd_slots_host;
     uint8_t        *ssd_stage_buf;
+    bool            ssd_stage_pinned;
     uint64_t        ssd_stage_cap;
     uint64_t        ssd_clock;
     uint64_t        ssd_hits;
@@ -64902,6 +64903,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
                            bool ssd_streaming, uint32_t ssd_cache_experts, uint64_t ssd_cache_bytes);
 static void m5_graph_reset(ds4_m5_gpu_graph *g);
 static void m5_graph_free(ds4_m5_gpu_graph *g);
+#ifndef __APPLE__
+static void m5_ssd_stage_free(uint8_t *p, bool pinned);
+#endif
 static bool m5_graph_forward_tokens(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                     const int *tokens, uint32_t n_tokens, bool all_logits, float *logits_out);
 static bool m5_graph_forward_tokens_ex(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
@@ -74447,7 +74451,11 @@ static void m5_graph_free(ds4_m5_gpu_graph *g) {
     free(g->ssd_layer_slot);
     free(g->ssd_top_idx_host);
     free(g->ssd_slots_host);
+#ifndef __APPLE__
+    m5_ssd_stage_free(g->ssd_stage_buf, g->ssd_stage_pinned);
+#else
     free(g->ssd_stage_buf);
+#endif
     memset(g, 0, sizeof(*g));
 }
 
@@ -74529,6 +74537,27 @@ static void *m5_ssd_pread_worker(void *arg) {
         }
     }
     return NULL;
+}
+#endif
+
+#ifndef __APPLE__
+/* DS4_M5_SSD_PIN=1: page-lock the miss staging buffer so the H2D slot uploads
+ * are pinned DMA copies instead of pageable cudaMemcpy. */
+static bool m5_ssd_pin_enabled(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("DS4_M5_SSD_PIN") && atoi(getenv("DS4_M5_SSD_PIN")) > 0;
+    return v > 0;
+}
+
+static uint8_t *m5_ssd_stage_alloc(uint64_t bytes, bool *pinned) {
+    uint8_t *p = xmalloc((size_t)bytes);
+    *pinned = m5_ssd_pin_enabled() && ds4_gpu_host_register(p, bytes);
+    return p;
+}
+
+static void m5_ssd_stage_free(uint8_t *p, bool pinned) {
+    if (p && pinned) ds4_gpu_host_unregister(p);
+    free(p);
 }
 #endif
 
@@ -74744,8 +74773,13 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
              * Mixer + Shared Expert already queued on the CUDA stream), then H2D upload. */
             const uint64_t need_bytes = (uint64_t)n_miss * (up_bytes + dn_bytes);
             if (need_bytes > g->ssd_stage_cap) {
+#ifndef __APPLE__
+                m5_ssd_stage_free(g->ssd_stage_buf, g->ssd_stage_pinned);
+                g->ssd_stage_buf = m5_ssd_stage_alloc(need_bytes, &g->ssd_stage_pinned);
+#else
                 free(g->ssd_stage_buf);
                 g->ssd_stage_buf = xmalloc((size_t)need_bytes);
+#endif
                 g->ssd_stage_cap = need_bytes;
             }
             uint8_t *stage_up = g->ssd_stage_buf;
@@ -74985,7 +75019,7 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->ssd_stage_cap    = 0;
 #else
         g->ssd_direct_ptr   = false;
-        g->ssd_stage_buf    = xmalloc((size_t)stage_bytes);
+        g->ssd_stage_buf    = m5_ssd_stage_alloc(stage_bytes, &g->ssd_stage_pinned);
         g->ssd_stage_cap    = stage_bytes;
 #endif
         (void)stage_bytes;
