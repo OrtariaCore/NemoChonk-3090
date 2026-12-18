@@ -1610,6 +1610,8 @@ typedef struct {
     int64_t     row_end;
     int64_t     ncols;
     size_t      dst_row_bytes;
+    const float *imx;            /* optional [groups][ncols] importance (processed) */
+    int64_t     imx_rows_per_group;
 } ds4q_mt_task;
 
 static void *ds4q_mt_worker(void *arg) {
@@ -1659,15 +1661,58 @@ static void *ds4q_mt_worker(void *arg) {
         } else if (t->dst_type == DS4Q_TYPE_BF16) {
             ds4q_f32_to_bf16_row(fsrc, (uint16_t *)dst_row, ncols);
         } else {
-            ds4q_quantize_chunk(t->dst_type, fsrc, dst_row, 0, 1, ncols, NULL);
+            const float *qw = t->imx ? t->imx + (size_t)(r / t->imx_rows_per_group) * (size_t)ncols : NULL;
+            ds4q_quantize_chunk(t->dst_type, fsrc, dst_row, 0, 1, ncols, qw);
         }
     }
     free(row_f32);
     return NULL;
 }
 
+static size_t ds4q_quantize_raw_mt_impl(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                                        int64_t nrows, int64_t ncols, int n_threads,
+                                        const float *imx, int64_t rows_per_group);
+
 size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
                             int64_t nrows, int64_t ncols, int n_threads) {
+    return ds4q_quantize_raw_mt_impl(dst_type, src_fmt, src, dst, nrows, ncols, n_threads, NULL, 1);
+}
+
+/* Like ds4q_quantize_raw_mt, with a per-group importance matrix (imatrix):
+ * rows [g*rows_per_group, (g+1)*rows_per_group) are quantized with the
+ * importance vector imx[g][0:ncols] (one group = one routed expert).
+ * Per group: an all-zero vector (no calibration data) becomes uniform
+ * importance (all ones); otherwise each column is floored at
+ * floor_frac * mean so a column never seen active keeps a small weight.
+ * imx == NULL is exactly ds4q_quantize_raw_mt. */
+size_t ds4q_quantize_raw_mt_imx(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                                int64_t nrows, int64_t ncols, int n_threads,
+                                const float *imx, int64_t rows_per_group, float floor_frac) {
+    if (!imx) return ds4q_quantize_raw_mt(dst_type, src_fmt, src, dst, nrows, ncols, n_threads);
+    if (rows_per_group <= 0 || nrows % rows_per_group != 0) return 0;
+    const int64_t groups = nrows / rows_per_group;
+    float *w = (float *)malloc((size_t)groups * (size_t)ncols * sizeof(float));
+    if (!w) return 0;
+    for (int64_t g = 0; g < groups; g++) {
+        const float *v = imx + (size_t)g * (size_t)ncols;
+        float *o = w + (size_t)g * (size_t)ncols;
+        double sum = 0.0;
+        for (int64_t c = 0; c < ncols; c++) sum += v[c] > 0.0f ? v[c] : 0.0f;
+        if (!(sum > 0.0)) {
+            for (int64_t c = 0; c < ncols; c++) o[c] = 1.0f;
+            continue;
+        }
+        const float fl = (float)(floor_frac * sum / (double)ncols);
+        for (int64_t c = 0; c < ncols; c++) o[c] = v[c] > fl ? v[c] : fl;
+    }
+    const size_t r = ds4q_quantize_raw_mt_impl(dst_type, src_fmt, src, dst, nrows, ncols, n_threads, w, rows_per_group);
+    free(w);
+    return r;
+}
+
+static size_t ds4q_quantize_raw_mt_impl(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                                        int64_t nrows, int64_t ncols, int n_threads,
+                                        const float *imx, int64_t rows_per_group) {
     if (nrows <= 0 || ncols <= 0) return 0;
     const size_t row_bytes = ds4q_row_size(dst_type, ncols);
     if (row_bytes == 0) return 0;
@@ -1676,7 +1721,7 @@ size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, vo
     if (n_threads > 64) n_threads = 64;
     if ((int64_t)n_threads > nrows) n_threads = (int)nrows;
     if (n_threads == 1 || nrows < 8) {
-        ds4q_mt_task task = { dst_type, src_fmt, src, (uint8_t *)dst, 0, nrows, ncols, row_bytes };
+        ds4q_mt_task task = { dst_type, src_fmt, src, (uint8_t *)dst, 0, nrows, ncols, row_bytes, imx, rows_per_group };
         ds4q_mt_worker(&task);
         return (size_t)nrows * row_bytes;
     }
@@ -1687,7 +1732,7 @@ size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, vo
     int64_t cur = 0;
     for (int i = 0; i < n_threads; i++) {
         const int64_t cnt = base + (i < rem ? 1 : 0);
-        tasks[i] = (ds4q_mt_task){ dst_type, src_fmt, src, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes };
+        tasks[i] = (ds4q_mt_task){ dst_type, src_fmt, src, (uint8_t *)dst, cur, cur + cnt, ncols, row_bytes, imx, rows_per_group };
         cur += cnt;
         pthread_create(&th[i], NULL, ds4q_mt_worker, &tasks[i]);
     }

@@ -302,6 +302,20 @@ class QuantsLib:
             ctypes.c_int,
         ]
         lib.ds4q_quantize_raw_mt.restype = ctypes.c_size_t
+        if hasattr(lib, "ds4q_quantize_raw_mt_imx"):
+            lib.ds4q_quantize_raw_mt_imx.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int64,
+                ctypes.c_float,
+            ]
+            lib.ds4q_quantize_raw_mt_imx.restype = ctypes.c_size_t
         if hasattr(lib, "ds4q_mxfp4_ocp_repack"):
             lib.ds4q_mxfp4_ocp_repack.argtypes = [
                 ctypes.c_char_p,
@@ -321,11 +335,14 @@ class QuantsLib:
         self._lib = lib
         return lib
 
-    def encode_raw_mt(self, raw: bytes, src_dtype: str, shape: tuple[int, ...], qtype: int, n_threads: int = 16) -> bytes:
+    def encode_raw_mt(self, raw: bytes, src_dtype: str, shape: tuple[int, ...], qtype: int, n_threads: int = 16,
+                      imx: bytes | None = None, rows_per_group: int = 0, floor_frac: float = 0.01) -> bytes:
         fmt_map = {"F32": 0, "F16": 1, "BF16": 2}
         if src_dtype not in fmt_map:
             fail(f"Unsupported safetensors dtype {src_dtype}")
         src_fmt = fmt_map[src_dtype]
+        if imx is not None and qtype in IMATRIX_QTYPES:
+            return self._raw_mt_imx(qtype, src_fmt, raw, shape, n_threads, imx, rows_per_group, floor_frac)
         if (src_fmt == 0 and qtype == QTYPE_F32) or (src_fmt == 1 and qtype == QTYPE_F16) or (src_fmt == 2 and qtype == QTYPE_BF16):
             return raw
         lib = self._ensure_lib()
@@ -364,11 +381,36 @@ class QuantsLib:
         del out_buf
         return bytes(out)
 
-    def encode_mxfp4_blocks_mt(self, blocks: bytes, shape: tuple[int, ...], qtype: int, n_threads: int = 16) -> bytes:
+    def _raw_mt_imx(self, qtype: int, src_fmt: int, raw: bytes, shape: tuple[int, ...], n_threads: int,
+                    imx: bytes, rows_per_group: int, floor_frac: float) -> bytes:
+        """ds4q_quantize_raw_mt_imx: imx = float32 [groups][ncols], one group per routed expert."""
+        lib = self._ensure_lib()
+        if not hasattr(lib, "ds4q_quantize_raw_mt_imx"):
+            fail(f"{self.lib_path} is too old (no ds4q_quantize_raw_mt_imx); rebuild with `make -C gguf-tools quants-shared`")
+        ncols = shape[0]
+        nrows = prod(shape[1:]) if len(shape) > 1 else 1
+        if nrows % rows_per_group != 0 or len(imx) != (nrows // rows_per_group) * ncols * 4:
+            fail(f"imatrix slice size {len(imx)} does not match shape {shape} / rows_per_group {rows_per_group}")
+        nbytes = qtype_nbytes(qtype, shape)
+        out = bytearray(nbytes)
+        out_buf = (ctypes.c_char * nbytes).from_buffer(out)
+        written = lib.ds4q_quantize_raw_mt_imx(
+            qtype, src_fmt, ctypes.c_char_p(raw), ctypes.cast(out_buf, ctypes.c_void_p), nrows, ncols, n_threads,
+            ctypes.c_char_p(imx), rows_per_group, floor_frac,
+        )
+        if written != nbytes:
+            fail(f"ds4q_quantize_raw_mt_imx wrote {written} bytes, expected {nbytes}")
+        del out_buf
+        return bytes(out)
+
+    def encode_mxfp4_blocks_mt(self, blocks: bytes, shape: tuple[int, ...], qtype: int, n_threads: int = 16,
+                               imx: bytes | None = None, rows_per_group: int = 0, floor_frac: float = 0.01) -> bytes:
         """ds4 MXFP4 blocks -> qtype. MXFP4 is a passthrough; other types are
         dequantized row by row (exact ds4 decode) and re-quantized in C threads."""
         if qtype == QTYPE_MXFP4:
             return blocks
+        if imx is not None:
+            return self._raw_mt_imx(qtype, 3, blocks, shape, n_threads, imx, rows_per_group, floor_frac)
         lib = self._ensure_lib()
         ncols = shape[0]
         nrows = prod(shape[1:]) if len(shape) > 1 else 1
@@ -405,6 +447,77 @@ class QuantsLib:
         if written != nbytes:
             fail(f"ds4q_quantize_chunk wrote {written} bytes, expected {nbytes}")
         return bytes(buf)
+
+
+# --- imatrix (llama.cpp legacy .dat, ds4 per-expert packing) ---
+
+IMATRIX_QTYPES = (QTYPE_Q3_K, QTYPE_Q2_K, QTYPE_Q4_K, QTYPE_IQ2_XXS)
+
+
+class Imatrix:
+    """ds4 routed-expert imatrix: entry name -> float32 [n_expert][ncols]
+    (mean of squared inputs per expert).  Optional `<file>.counts`
+    (`layer expert count` lines) gives per-expert sample counts; experts with
+    fewer than `min_samples` samples get uniform importance."""
+
+    def __init__(self, path: str, n_expert: int, min_samples: int = 8, floor_frac: float = 0.01):
+        self.path = path
+        self.n_expert = n_expert
+        self.min_samples = min_samples
+        self.floor_frac = floor_frac
+        self.entries: dict[str, tuple[bytes, int]] = {}
+        with open(path, "rb") as f:
+            data = f.read()
+        off = 0
+
+        def i32() -> int:
+            nonlocal off
+            v = struct.unpack_from("<i", data, off)[0]
+            off += 4
+            return v
+
+        n = i32()
+        for _ in range(n):
+            ln = i32()
+            name = data[off:off + ln].decode()
+            off += ln
+            _ncall = i32()
+            nval = i32()
+            blob = data[off:off + nval * 4]
+            off += nval * 4
+            if nval % n_expert != 0:
+                fail(f"imatrix {name}: {nval} values not a multiple of n_expert={n_expert}")
+            self.entries[name] = (blob, nval // n_expert)
+        self.counts: dict[int, list[int]] = {}
+        cpath = path + ".counts"
+        if os.path.exists(cpath):
+            for line in open(cpath):
+                if line.startswith("#") or not line.strip():
+                    continue
+                il, e, c = (int(x) for x in line.split())
+                self.counts.setdefault(il, [0] * n_expert)[e] = c
+        self.used = 0
+        self.uniform_experts = 0
+        print(f"imatrix: {len(self.entries)} entries from {path}"
+              f" ({'with' if self.counts else 'without'} counts, min_samples={min_samples}, floor={floor_frac})", flush=True)
+
+    def slice(self, gguf_name: str, e0: int, e1: int, ncols: int) -> bytes | None:
+        ent = self.entries.get(gguf_name)
+        if ent is None:
+            return None
+        blob, nc = ent
+        if nc != ncols:
+            fail(f"imatrix {gguf_name}: {nc} columns, tensor expects {ncols}")
+        part = bytearray(blob[e0 * nc * 4:e1 * nc * 4])
+        m = re.match(r"blk\.(\d+)\.", gguf_name)
+        cnt = self.counts.get(int(m.group(1))) if (m and self.counts) else None
+        for e in range(e0, e1):
+            if cnt is not None and cnt[e] < self.min_samples:
+                # zero vector -> uniform importance in ds4q_quantize_raw_mt_imx
+                part[(e - e0) * nc * 4:(e - e0 + 1) * nc * 4] = bytes(nc * 4)
+                self.uniform_experts += 1
+        self.used += e1 - e0
+        return bytes(part)
 
 
 # --- GGUF writer ---
@@ -843,6 +956,9 @@ def convert_checkpoint(
     n_threads: int = 16,
     expert_down_qtype: int | None = None,
     dense_q8_pattern: str | None = None,
+    imatrix_path: str | None = None,
+    imatrix_min_samples: int = 8,
+    imatrix_floor: float = 0.01,
 ) -> None:
     if expert_down_qtype is None:
         expert_down_qtype = expert_qtype
@@ -854,6 +970,7 @@ def convert_checkpoint(
     cfg = parse_checkpoint_config(src_dir)
     store = SafetensorsStore(src_dir)
     ql = QuantsLib(lib_path)
+    imx = Imatrix(imatrix_path, int(cfg["n_experts"]), imatrix_min_samples, imatrix_floor) if imatrix_path else None
 
     tekken_path = tokenizer_path if tokenizer_path else os.path.join(src_dir, "tekken.json")
     if not os.path.exists(tekken_path):
@@ -1115,11 +1232,15 @@ def convert_checkpoint(
                         if i + 1 < len(starts):
                             fut = pool.submit(_read_batch, starts[i + 1])
                         e1 = min(NE, e0 + batch_e)
-                        payload = ql.encode_mxfp4_blocks_mt(joined, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
+                        imx_part = imx.slice(_gname, e0, e1, _in) if (imx is not None and _qt in IMATRIX_QTYPES) else None
+                        payload = ql.encode_mxfp4_blocks_mt(joined, (_in, _out, e1 - e0), _qt, n_threads=n_threads,
+                                                            imx=imx_part, rows_per_group=_out,
+                                                            floor_frac=imatrix_floor)
                         del joined
                         fp.write(payload)
                         written += len(payload)
-                print(f"  [{_idx + 1:2d}/{_tot}] {_gname} native-mxfp4 -> qtype {_qt} ({written / (1 << 20):.1f} MiB)", flush=True)
+                tag = " imatrix" if (imx is not None and _gname in imx.entries and _qt in IMATRIX_QTYPES) else ""
+                print(f"  [{_idx + 1:2d}/{_tot}] {_gname} native-mxfp4 -> qtype {_qt}{tag} ({written / (1 << 20):.1f} MiB)", flush=True)
                 return written
             # Batch 16 experts per C multithreaded call for maximal throughput & tiny RAM (~100 MB)
             batch_e = 16
@@ -1137,7 +1258,9 @@ def convert_checkpoint(
                         fail(f"mixed dtypes in {_lp}.experts.*.{_wn}")
                     chunks.append(raw)
                 joined = b"".join(chunks)
-                payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), _qt, n_threads=n_threads)
+                imx_part = imx.slice(_gname, e0, e1, _in) if (imx is not None and _qt in IMATRIX_QTYPES) else None
+                payload = ql.encode_raw_mt(joined, dtype0, (_in, _out, e1 - e0), _qt, n_threads=n_threads,
+                                           imx=imx_part, rows_per_group=_out, floor_frac=imatrix_floor)
                 fp.write(payload)
                 written += len(payload)
             print(f"  [{_idx + 1:2d}/{_tot}] {_gname} ({written / (1 << 20):.1f} MiB)", flush=True)
@@ -1149,6 +1272,9 @@ def convert_checkpoint(
         total_bytes = w.write(out_path)
     finally:
         store.close()
+    if imx is not None:
+        print(f"imatrix: {imx.used} expert slices weighted, {imx.uniform_experts} with uniform fallback "
+              f"(< {imx.min_samples} samples); tensors absent from the imatrix keep the unweighted path", flush=True)
     print(
         f"Wrote {out_path} ({len(w.plan)} tensors, {len(blocks)} blocks, "
         f"variant={cfg['variant']}, size={total_bytes / (1 << 30):.2f} GiB)",
@@ -1934,6 +2060,12 @@ def main() -> None:
     ap.add_argument("--tokens", default="1,65,66,67,68", help="Comma-separated token IDs for --ref-out")
     ap.add_argument("--quants-lib", default=None, help="Path to libds4quants.{dylib,so}")
     ap.add_argument("--tokenizer", default=None, help="Path to tekken.json (default: <src>/tekken.json)")
+    ap.add_argument("--imatrix", default=None,
+                    help="ds4 routed-expert imatrix .dat (ds4 --imatrix-out): importance weights for Q3_K/Q2_K/Q4_K/IQ2_XXS routed experts")
+    ap.add_argument("--imatrix-min-samples", type=int, default=8,
+                    help="Experts with fewer samples (from <imatrix>.counts) get uniform importance (default 8)")
+    ap.add_argument("--imatrix-floor", type=float, default=0.01,
+                    help="Per-expert floor on column importance, as a fraction of the expert mean (default 0.01)")
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 8), help="Quantization worker threads")
     args = ap.parse_args()
 
@@ -1981,6 +2113,9 @@ def main() -> None:
             n_threads=args.threads,
             expert_down_qtype=expert_down_qtype,
             dense_q8_pattern=args.dense_q8_pattern,
+            imatrix_path=args.imatrix,
+            imatrix_min_samples=args.imatrix_min_samples,
+            imatrix_floor=args.imatrix_floor,
         )
         if args.vision_out:
             convert_vision_checkpoint(args.src, args.vision_out, dense_qtype, args.quants_lib, n_threads=args.threads)

@@ -70,6 +70,9 @@ size_t ds4q_quantize_chunk(ds4q_type type, const float *src, void *dst,
  * or ds4 MXFP4 17-byte blocks (3, dequantized row by row; copied as-is for MXFP4 output). */
 size_t ds4q_quantize_raw_mt(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
                             int64_t nrows, int64_t ncols, int n_threads);
+size_t ds4q_quantize_raw_mt_imx(ds4q_type dst_type, int src_fmt, const void *src, void *dst,
+                                int64_t nrows, int64_t ncols, int n_threads,
+                                const float *imx, int64_t rows_per_group, float floor_frac);
 
 /* Native MXFP4 (OCP packing: elem 2j low nibble, 2j+1 high; E8M0 scale per 32)
  * -> ds4 block_mxfp4, bit-exact nibble shuffle. Returns bytes written. */
