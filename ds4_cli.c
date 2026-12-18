@@ -897,17 +897,9 @@ static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_
     return 0;
 }
 
-static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
-    ds4_session *session = NULL;
-    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
-        fprintf(stderr, "ds4: --dump-logprobs requires a graph session backend\n");
-        return 1;
-    }
-    if (cli_wait_distributed_route(cfg, session) != 0) {
-        ds4_session_free(session);
-        return 1;
-    }
-
+static int run_logprob_dump_one(ds4_engine *engine, ds4_session *session, const cli_config *cfg,
+                                const ds4_tokens *prompt, const char *out_path,
+                                const char *force_path, int n_predict_override) {
     char err[160];
     cli_prefill_progress progress = {
         .base_tokens = 0,
@@ -922,16 +914,14 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
         ds4_session_set_progress(session, NULL, NULL);
         ds4_session_set_display_progress(session, NULL, NULL);
         fprintf(stderr, "ds4: prompt processing failed: %s\n", err);
-        ds4_session_free(session);
         return 1;
     }
     ds4_session_set_progress(session, NULL, NULL);
     ds4_session_set_display_progress(session, NULL, NULL);
 
-    FILE *fp = fopen(cfg->gen.dump_logprobs_path, "wb");
+    FILE *fp = fopen(out_path, "wb");
     if (!fp) {
-        fprintf(stderr, "ds4: failed to open --dump-logprobs file: %s\n", cfg->gen.dump_logprobs_path);
-        ds4_session_free(session);
+        fprintf(stderr, "ds4: failed to open --dump-logprobs file: %s\n", out_path);
         return 1;
     }
 
@@ -940,14 +930,13 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
     ds4_token_score *scores = calloc((size_t)k, sizeof(scores[0]));
     if (!scores) {
         fclose(fp);
-        ds4_session_free(session);
         return 1;
     }
 
     fprintf(fp, "{\n  \"source\":\"ds4\",\n  \"prompt_tokens\":%d,\n  \"ctx\":%d,\n  \"top_k\":%d,\n  \"steps\":[\n",
             prompt->len, cfg->gen.ctx_size, k);
     int generated = 0;
-    int max_tokens = cfg->gen.n_predict;
+    int max_tokens = n_predict_override > 0 ? n_predict_override : cfg->gen.n_predict;
     int room = ds4_session_ctx(session) - ds4_session_pos(session);
     if (room <= 1) max_tokens = 0;
     else if (max_tokens > room - 1) max_tokens = room - 1;
@@ -955,7 +944,6 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
      * token id per line, e.g. the "selected" ids of another model's dump) so
      * two quantizations can be compared position by position (top-1 / KLD). */
     int *forced = NULL, n_forced = 0;
-    const char *force_path = getenv("DS4_LOGPROBS_FORCE");
     if (force_path && force_path[0]) {
         FILE *ff = fopen(force_path, "rb");
         if (!ff) {
@@ -1002,21 +990,87 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
             free(forced);
             free(scores);
             fclose(fp);
-            ds4_session_free(session);
             return 1;
         }
     }
     free(forced);
     fputs("\n  ]\n}\n", fp);
     if (fclose(fp) != 0) {
-        fprintf(stderr, "ds4: failed to close --dump-logprobs file: %s\n", cfg->gen.dump_logprobs_path);
+        fprintf(stderr, "ds4: failed to close --dump-logprobs file: %s\n", out_path);
         free(scores);
-        ds4_session_free(session);
         return 1;
     }
     free(scores);
-    ds4_session_free(session);
     return 0;
+}
+
+static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
+    ds4_session *session = NULL;
+    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+        fprintf(stderr, "ds4: --dump-logprobs requires a graph session backend\n");
+        return 1;
+    }
+    if (cli_wait_distributed_route(cfg, session) != 0) {
+        ds4_session_free(session);
+        return 1;
+    }
+
+    const char *batch_path = getenv("DS4_LOGPROBS_BATCH");
+    if (batch_path && batch_path[0]) {
+        FILE *bf = fopen(batch_path, "rb");
+        if (!bf) {
+            fprintf(stderr, "ds4: cannot open DS4_LOGPROBS_BATCH=%s\n", batch_path);
+            ds4_session_free(session);
+            return 1;
+        }
+        char line[4096];
+        int idx = 0, rc = 0;
+        while (fgets(line, sizeof(line), bf)) {
+            char *nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            if (!line[0] || line[0] == '#') continue;
+            char *pfile = line;
+            char *t1 = strchr(pfile, '\t');
+            if (!t1) continue;
+            *t1++ = '\0';
+            char *ojson = t1;
+            char *t2 = strchr(ojson, '\t');
+            char *fpath = NULL;
+            int npred = cfg->gen.n_predict;
+            if (t2) {
+                *t2++ = '\0';
+                fpath = t2;
+                char *t3 = strchr(fpath, '\t');
+                if (t3) {
+                    *t3++ = '\0';
+                    int v = atoi(t3);
+                    if (v > 0) npred = v;
+                }
+                if (!fpath[0] || !strcmp(fpath, "-")) fpath = NULL;
+            }
+            char *ptext = read_prompt_file(pfile, true);
+            cli_generation_options gopt = cfg->gen;
+            gopt.prompt = ptext;
+            ds4_tokens ptoks = {0};
+            build_prompt(engine, &gopt, &ptoks);
+            free(ptext);
+            ds4_session_invalidate(session);
+            idx++;
+            fprintf(stderr, "ds4: [batch %d] prompt=%s (%d tok) -> %s%s\n",
+                    idx, pfile, ptoks.len, ojson, fpath ? " [forced]" : "");
+            rc = run_logprob_dump_one(engine, session, cfg, &ptoks, ojson, fpath, npred);
+            ds4_tokens_free(&ptoks);
+            if (rc != 0) break;
+        }
+        fclose(bf);
+        ds4_session_free(session);
+        return rc;
+    }
+
+    int rc = run_logprob_dump_one(engine, session, cfg, prompt, cfg->gen.dump_logprobs_path,
+                                  getenv("DS4_LOGPROBS_FORCE"), 0);
+    ds4_session_free(session);
+    return rc;
 }
 
 static void print_diag_token(FILE *fp, ds4_engine *engine, int token) {
