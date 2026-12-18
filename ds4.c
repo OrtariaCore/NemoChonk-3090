@@ -75524,21 +75524,65 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
         }
     }
 
-    const bool use_dpos = (dg_rc == 0);
+    /* DS4_M5_SEG_GRAPH=1: --ssd-streaming decode split into CUDA-graph segments
+     * between the per-MoE-layer host syncs (router readback, expert prepare).
+     * A replayed segment skips its encode by forcing ok=false (every launch in
+     * the region is an `ok = ok && ...` chain) and restoring it at the boundary. */
+    static int seg_env = -1;
+    if (seg_env < 0) { const char *se = getenv("DS4_M5_SEG_GRAPH"); seg_env = (se && atoi(se) > 0) ? 1 : 0; }
+    const bool seg_mode = seg_env && dg_rc != 0 && !try_decode_graph && !has_vision_in_chunk &&
+                          g->ssd_streaming && g->ram_tier && g->tp_world <= 1u && T == 1u && !all_logits &&
+                          ds4_gpu_decode_graphs_supported();
+    ds4_decode_graph_key seg_key;
+    memset(&seg_key, 0, sizeof(seg_key));
+    int seg_rc = -1;
+    bool seg_skip = false, seg_ok_saved = true;
+    uint32_t seg_i = 0;
+    const uint32_t seg_variant = (want_head ? 1u : 0u) | (g->mtp_h ? 2u : 0u) | (argmax_out ? 4u : 0u);
+    if (seg_mode) {
+        ok = ds4_gpu_tensor_write(g->d_pos0, 0, &pos0, sizeof(uint32_t)) != 0;
+        if (!ok) return false;
+    }
+#define M5_SEG_BEGIN() do { \
+        if (seg_mode && ok) { \
+            memset(&seg_key, 0, sizeof(seg_key)); \
+            seg_key.il = 2u + seg_i++; seg_key.island = 2u; seg_key.variant = seg_variant; \
+            seg_key.cur_hc = g->R; seg_key.after_attn_hc = g->logits; \
+            seg_key.after_ffn_hc = g->d_pos0; seg_key.attn_norm = g->ssd_slots_gpu; \
+            seg_rc = seg_key.il < 64u ? ds4_gpu_decode_graph_begin(&seg_key) : -1; \
+            if (seg_rc == 1) { seg_skip = true; seg_ok_saved = ok; ok = false; } \
+        } \
+    } while (0)
+#define M5_SEG_END() do { \
+        if (seg_mode) { \
+            if (seg_skip) { ok = seg_ok_saved; seg_skip = false; } \
+            else if (seg_rc == 0) { \
+                if (!ok) ds4_gpu_decode_graph_abort(&seg_key); \
+                else if (ds4_gpu_decode_graph_end(&seg_key) != 0) { \
+                    fprintf(stderr, "ds4: m5 segment graph capture failed (seg %u)\n", seg_key.il); \
+                    ok = false; \
+                } \
+            } \
+            seg_rc = -1; \
+        } \
+    } while (0)
+
+    const bool use_dpos = (dg_rc == 0) || seg_mode;
     if (use_dpos) ds4_gpu_m5_set_decode_pos_tensor(g->d_pos0);
 
     bool in_cmd = false;
-    if (!use_dpos) {
+    if (!use_dpos || seg_mode) {
         if (!ds4_gpu_begin_commands()) return false;
         in_cmd = true;
     }
 
+    M5_SEG_BEGIN();
     if (!has_vision_in_chunk) {
-        ok = ds4_gpu_m5_embed_replicate_tensor(g->R, g->token_ids, m->map, m->size,
+        ok = ok && ds4_gpu_m5_embed_replicate_tensor(g->R, g->token_ids, m->map, m->size,
                 w->token_embd->abs_offset, w->token_embd->type, T, E, V, WR) != 0;
     }
 
-    for (uint32_t il = 0; il < g_ds4_m5.n_blocks && ok; il++) {
+    for (uint32_t il = 0; il < g_ds4_m5.n_blocks && (ok || seg_skip); il++) {
         const ds4_layer_weights *l = &w->layer[il];
         const bool is_moe = ds4_m5_is_moe(il);
 
@@ -75554,6 +75598,7 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                     m->map, m->size, l->ffn_exp_probs_b->abs_offset, T, NE, K,
                     g_ds4_m5.router_bias_logit, g_ds4_m5.routed_scale);
             ok = ok && m5_graph_dense_mm(g->latent, m, l->m5_moe_down_proj, g->rx, T);
+            M5_SEG_END();
             if (g->ssd_streaming && ok) {
                 const double tw0 = m5_now_ms();
                 ok = ds4_gpu_end_commands() != 0;
@@ -75561,7 +75606,7 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                 g->ssd_wait_ms += (m5_now_ms() - tw0);
                 if (ok) {
                     const size_t idx_bytes = (size_t)T * K * sizeof(int32_t);
-                    if (g->ssd_direct_ptr) {
+                    if (g->ssd_direct_ptr && !seg_mode) {
                         const void *src = ds4_gpu_tensor_contents(g->top_idx);
                         if (!src) ok = false;
                         else memcpy(g->ssd_top_idx_host, src, idx_bytes);
@@ -75574,6 +75619,7 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                     in_cmd = ok;
                 }
             }
+            M5_SEG_BEGIN();
         }
 
         /* 1. Mixer */
@@ -75657,7 +75703,9 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
                  * executes them concurrently with CPU parallel NVMe expert pread! */
                 ok = ok && ds4_gpu_flush_commands() != 0;
 #endif
+                M5_SEG_END();
                 ok = ok && m5_ssd_prepare_layer_from_host(g, l, il, T);
+                M5_SEG_BEGIN();
                 if (ok && g->ssd_xmap_ready) {
                     /* Prefill: MMQ grid over the layer's NE experts (ids = router ids),
                      * weights fetched from the slot pool through the uploaded map. */
@@ -75743,7 +75791,14 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
         }
     }
 
-    if (use_dpos) {
+    M5_SEG_END();
+#undef M5_SEG_BEGIN
+#undef M5_SEG_END
+    if (seg_mode) {
+        ds4_gpu_m5_set_decode_pos_tensor(NULL);
+        if (ok && want_head && g->mtp_h) g->mtp_h_rows = 1u;
+    }
+    if (use_dpos && !seg_mode) {
         ds4_gpu_m5_set_decode_pos_tensor(NULL);
         if (!ok) {
             ds4_gpu_decode_graph_abort(&dg_key);
@@ -81776,7 +81831,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         if (g_ds4_m5.dsa_n_head > 0 && ctx_size > 0) {
             /* Keep DSA idx_scores[cap * ctx_size] <= 128 MiB while still batching
              * large prefill chunks (512 tok/chunk up to 64k ctx, 256 at 128k). */
-            uint32_t dsa_cap = (uint32_t)((128u * 1024u * 1024u) / ((uint64_t)ctx_size * sizeof(float)));
+            const char *dsa_mb_env = getenv("DS4_M5_DSA_SCORES_MB");
+            const uint64_t dsa_mb = (dsa_mb_env && atoi(dsa_mb_env) > 0) ? (uint64_t)atoi(dsa_mb_env) : 128u;
+            uint32_t dsa_cap = (uint32_t)((dsa_mb * 1024u * 1024u) / ((uint64_t)ctx_size * sizeof(float)));
             if (dsa_cap < 64u) dsa_cap = 64u;
             if (cap > dsa_cap) cap = dsa_cap;
         }
