@@ -1981,6 +1981,35 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
 }
 
 /* 14. Multi-quant dense matvec (4 warps per block = 128 threads) */
+template<int N_TOK>
+__global__ void __launch_bounds__(128, 4) m5_matmul_f32_vec_kernel(
+        float * __restrict__ out, const float * __restrict__ W, const float * __restrict__ x,
+        uint32_t in_dim4, uint32_t out_dim) {
+    const uint32_t row = blockIdx.x * 4u + threadIdx.y;
+    if (row >= out_dim) return;
+    const uint32_t lane = threadIdx.x;
+    const float4 *w4 = (const float4 *)(W + (uint64_t)row * (in_dim4 * 4u));
+    const float4 *x4 = (const float4 *)x;
+    float acc[N_TOK];
+#pragma unroll
+    for (int t = 0; t < N_TOK; t++) acc[t] = 0.0f;
+    for (uint32_t d = lane; d < in_dim4; d += 32u) {
+        const float4 wv = w4[d];
+#pragma unroll
+        for (int t = 0; t < N_TOK; t++) {
+            const float4 xv = x4[(uint64_t)t * in_dim4 + d];
+            acc[t] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N_TOK; t++) {
+        float s = acc[t];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0u) out[(uint64_t)t * out_dim + row] = s;
+    }
+}
+
 template<unsigned TYPE>
 __global__ void dense_gemv_kernel(float *out, const char *W, const float *x,
         uint32_t T, uint32_t in_dim, uint32_t out_dim, uint64_t stride) {
@@ -2991,6 +3020,28 @@ extern "C" int ds4_gpu_m5_moe_experts_down_accum_buf_tensor(
         dim3((latent_dim + 3u) / 4u, n_tokens), cuda_decode_stream()
     };
     return m5_gpu::dispatch_quant(weight_type, fn) && m5_gpu::ok_launch("Mistral 5 moe_down_buf");
+}
+
+extern "C" int ds4_gpu_m5_matmul_f32_vec_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint32_t n_tokens) {
+    if (!out || !x || !model_map || n_tokens == 0 || n_tokens > 4u || (in_dim & 3u) != 0u) return 0;
+    const uint64_t w_bytes = in_dim * out_dim * sizeof(float);
+    const float *W = (const float *)m5_gpu::weight_ptr(model_map, model_size, weight_offset, w_bytes);
+    if (!W) return 0;
+    const dim3 grid(((uint32_t)out_dim + 3u) / 4u, 1u, 1u);
+    const dim3 blk(32u, 4u, 1u);
+    const uint32_t in_dim4 = (uint32_t)(in_dim >> 2u);
+    const cudaStream_t stream = cuda_decode_stream();
+    switch (n_tokens) {
+    case 1u: m5_gpu::m5_matmul_f32_vec_kernel<1><<<grid, blk, 0, stream>>>((float *)out->ptr, W, (const float *)x->ptr, in_dim4, (uint32_t)out_dim); break;
+    case 2u: m5_gpu::m5_matmul_f32_vec_kernel<2><<<grid, blk, 0, stream>>>((float *)out->ptr, W, (const float *)x->ptr, in_dim4, (uint32_t)out_dim); break;
+    case 3u: m5_gpu::m5_matmul_f32_vec_kernel<3><<<grid, blk, 0, stream>>>((float *)out->ptr, W, (const float *)x->ptr, in_dim4, (uint32_t)out_dim); break;
+    case 4u: m5_gpu::m5_matmul_f32_vec_kernel<4><<<grid, blk, 0, stream>>>((float *)out->ptr, W, (const float *)x->ptr, in_dim4, (uint32_t)out_dim); break;
+    default: return 0;
+    }
+    return m5_gpu::ok_launch("Mistral 5 matmul_f32_vec");
 }
 
 extern "C" int ds4_gpu_m5_dense_gemv_tensor(

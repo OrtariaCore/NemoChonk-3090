@@ -74494,6 +74494,12 @@ static bool m5_graph_dense_mm(ds4_gpu_tensor *out, const ds4_model *m, const ds4
         rc = ds4_gpu_matmul_f16_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
     case DS4_TENSOR_F32:
+#ifndef __APPLE__
+        if (T >= 1u && T <= 4u && (in_dim & 3u) == 0u) {
+            rc = ds4_gpu_m5_matmul_f32_vec_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
+            if (rc != 0) break;
+        }
+#endif
         rc = ds4_gpu_matmul_f32_tensor(out, m->map, m->size, w->abs_offset, in_dim, out_dim, x, T);
         break;
     case DS4_TENSOR_Q4_0:
@@ -74907,13 +74913,15 @@ static bool m5_ssd_prepare_layer_from_host(ds4_m5_gpu_graph *g, const ds4_layer_
     uint32_t n_miss = 0;
     bool ok = true;
 
-    /* 2-hit filtered H2D-only scratch slots for decode/verify (T <= 4): avoids D2D+D2H+eviction on 1-hit cold misses */
+    /* 2-hit filtered H2D-only scratch slots for decode/verify (T <= 4): avoids D2D+D2H+eviction on 1-hit cold misses.
+     * MTP layer (il == n_blocks) is absent from trunk hotlists so promote its hot experts on hit #1. */
     static int promote_thresh = -1;
     if (promote_thresh < 0) {
         const char *pe = getenv("DS4_M5_PROMOTE_HITS");
-        promote_thresh = (pe && atoi(pe) > 0) ? atoi(pe) : 3;
+        promote_thresh = (pe && atoi(pe) > 0) ? atoi(pe) : 2;
     }
-    const bool use_h2d_scratch = (g->ram_tier && g->ssd_scratch_n > 0 && T <= 4u && promote_thresh > 1);
+    const bool use_h2d_scratch = (g->ram_tier && g->ssd_scratch_n > 0 && T <= 4u &&
+                                  promote_thresh > 1 && il < g_ds4_m5.n_blocks);
     int32_t h2d_vslot[64];
     void   *h2d_ram_up[64];
     void   *h2d_ram_dn[64];

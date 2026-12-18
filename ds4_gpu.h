@@ -108,6 +108,9 @@ void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offset_elems);
 void ds4_gpu_m5_set_moe_ncols_max(int max_cols);
 void ds4_gpu_m5_set_moe_umap(const ds4_gpu_tensor *map, uint64_t offset_elems);
 void ds4_gpu_m5_set_q8_1_reuse(int reuse);
+int ds4_gpu_m5_matmul_f32_vec_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+                                     uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+                                     const ds4_gpu_tensor *x, uint32_t n_tokens);
 int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            uint64_t up_bytes, uint64_t dn_bytes,
                            uint32_t n, const int32_t *vslot,

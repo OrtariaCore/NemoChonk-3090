@@ -3758,6 +3758,23 @@ int ds4_mmq_dense_vec_impl(
         (void)cudaMemsetAsync(out_f32, 0, (size_t)M * (size_t)N * sizeof(float), stream);
     }
 
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        static int q8_old = -1;
+        if (q8_old < 0) q8_old = getenv("DS4_MMQ_Q8_OLD") != NULL;
+        if (!q8_old && N >= 1 && N <= 4) {
+            mul_mat_vec_q8_0_dense_fast_launch(
+                W, (const void *)src1_q8_1_ptr, out_f32,
+                K, M, N, (int)s01_row, (int)s11_y, (int)s1_dst, stream);
+            err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                fprintf(stderr, "%s: mul_mat_vec_q8_0_dense_fast failed: %s\n",
+                        tag, cudaGetErrorString(err));
+                return -3;
+            }
+            return 0;
+        }
+    }
+
     mul_mat_vec_q_switch_type(
         /*vx=*/W, /*type_x=*/type,
         /*vy=*/(const void *)src1_q8_1_ptr,

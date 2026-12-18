@@ -1338,6 +1338,106 @@ void mul_mat_vec_q3_K_moe_down_umap_launch(
         (uint32_t)stride_row_x, (uint32_t)stride_col_y, (uint32_t)stride_channel_x);
 }
 
+/* High-bandwidth 1-warp-per-row-group Q8_0 dense matvec for T = 1..4.
+ * Loads each Q8_0 weight block ONCE into registers and dots against all N_TOK tokens
+ * (zero shared memory, zero __syncthreads(), bit-identical across T=1..4!). */
+template <int N_TOK, int ROWS_PER_WARP, int NWARPS>
+__launch_bounds__(32 * NWARPS, 4)
+static __global__ void mul_mat_vec_q8_0_dense_fast_kernel(
+        const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
+        const uint32_t blocks_per_row, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst) {
+    const uint32_t row0 = (blockIdx.x * NWARPS + threadIdx.y) * ROWS_PER_WARP;
+    if (row0 >= nrows_x) return;
+
+    const int lane = (int)threadIdx.x;
+    const int iqs  = (lane & 3) * 2; /* 0, 2, 4, 6 */
+    const int kb0  = lane >> 2;      /* 0..7 */
+
+    const block_q8_0 *w_base = (const block_q8_0 *)vx + (size_t)row0 * stride_row_x;
+    const block_q8_1 *y_base = (const block_q8_1 *)vy;
+
+    float acc[ROWS_PER_WARP][N_TOK];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; r++) {
+#pragma unroll
+        for (int t = 0; t < N_TOK; t++) acc[r][t] = 0.0f;
+    }
+
+    for (uint32_t kb = (uint32_t)kb0; kb < blocks_per_row; kb += 8u) {
+        int u0[N_TOK], u1[N_TOK];
+        float d8[N_TOK];
+#pragma unroll
+        for (int t = 0; t < N_TOK; t++) {
+            const block_q8_1 *yt = y_base + (size_t)t * stride_col_y + kb;
+            u0[t] = get_int_b4(yt->qs, iqs);
+            u1[t] = get_int_b4(yt->qs, iqs + 1);
+            d8[t] = __low2float(yt->ds);
+        }
+
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; r++) {
+            if (ROWS_PER_WARP > 1 && row0 + (uint32_t)r >= nrows_x) continue;
+            const block_q8_0 *bq = w_base + (size_t)r * stride_row_x + kb;
+            const float dw = __half2float(bq->d);
+            const int v0 = get_int_b2(bq->qs, iqs);
+            const int v1 = get_int_b2(bq->qs, iqs + 1);
+#pragma unroll
+            for (int t = 0; t < N_TOK; t++) {
+                int sumi = ggml_cuda_dp4a(v0, u0[t], 0);
+                sumi = ggml_cuda_dp4a(v1, u1[t], sumi);
+                acc[r][t] += (float)sumi * (dw * d8[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; r++) {
+        if (ROWS_PER_WARP > 1 && row0 + (uint32_t)r >= nrows_x) continue;
+#pragma unroll
+        for (int t = 0; t < N_TOK; t++) {
+            const float s = warp_reduce_sum<32>(acc[r][t]);
+            if (lane == 0) {
+                dst[(size_t)t * stride_col_dst + row0 + (uint32_t)r] = s;
+            }
+        }
+    }
+}
+
+template <int N_TOK>
+static void mul_mat_vec_q8_0_dense_fast_dispatch(
+        const void * vx, const void * vy, float * dst,
+        const uint32_t blocks_per_row, const uint32_t nrows_x,
+        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        cudaStream_t stream) {
+    if (nrows_x >= 512u) {
+        const dim3 grid((nrows_x + 7u) / 8u, 1, 1);
+        const dim3 blk(32, 4, 1);
+        mul_mat_vec_q8_0_dense_fast_kernel<N_TOK, 2, 4><<<grid, blk, 0, stream>>>(
+            vx, vy, dst, blocks_per_row, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+    } else {
+        const dim3 grid(nrows_x, 1, 1);
+        const dim3 blk(32, 1, 1);
+        mul_mat_vec_q8_0_dense_fast_kernel<N_TOK, 1, 1><<<grid, blk, 0, stream>>>(
+            vx, vy, dst, blocks_per_row, nrows_x, stride_row_x, stride_col_y, stride_col_dst);
+    }
+}
+
+void mul_mat_vec_q8_0_dense_fast_launch(
+        const void * vx, const void * vy, float * dst,
+        const int ncols_x, const int nrows_x, const int ncols_dst,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        cudaStream_t stream) {
+    const uint32_t bpr = (uint32_t)(ncols_x / QK8_0);
+    switch (ncols_dst) {
+        case 1: mul_mat_vec_q8_0_dense_fast_dispatch<1>(vx, vy, dst, bpr, (uint32_t)nrows_x, (uint32_t)stride_row_x, (uint32_t)stride_col_y, (uint32_t)stride_col_dst, stream); break;
+        case 2: mul_mat_vec_q8_0_dense_fast_dispatch<2>(vx, vy, dst, bpr, (uint32_t)nrows_x, (uint32_t)stride_row_x, (uint32_t)stride_col_y, (uint32_t)stride_col_dst, stream); break;
+        case 3: mul_mat_vec_q8_0_dense_fast_dispatch<3>(vx, vy, dst, bpr, (uint32_t)nrows_x, (uint32_t)stride_row_x, (uint32_t)stride_col_y, (uint32_t)stride_col_dst, stream); break;
+        case 4: mul_mat_vec_q8_0_dense_fast_dispatch<4>(vx, vy, dst, bpr, (uint32_t)nrows_x, (uint32_t)stride_row_x, (uint32_t)stride_col_y, (uint32_t)stride_col_dst, stream); break;
+        default: break;
+    }
+}
+
 // ds4: ggml-graph entry points elided.  ds4 calls mul_mat_vec_q_switch_type
 // (above) directly through ds4_mmq.cu and never builds ggml_tensor structs.
 // Re-enable with DS4_MMVQ_INCLUDE_GGML_ENTRIES if the full upstream entries
