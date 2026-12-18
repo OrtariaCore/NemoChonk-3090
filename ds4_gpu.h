@@ -4057,6 +4057,8 @@ int ds4_gpu_m5_moe_router_tensor(
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         bool bias_logit, float routed_scale);
+int ds4_gpu_m5_build_umap_t1_tensor(
+        ds4_gpu_tensor *umap, const ds4_gpu_tensor *top_idx, uint32_t top_k);
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,

@@ -2526,6 +2526,87 @@ __global__ void moe_router_kernel(int32_t *top_idx, float *top_w,
     }
 }
 
+/* 13b. Single-warp register MoE router (NE <= 512, K <= 16): zero barriers, bit-identical tie-breaking. */
+__global__ void __launch_bounds__(32, 8) moe_router_warp512_kernel(
+        int32_t * __restrict__ top_idx, float * __restrict__ top_w,
+        const float * __restrict__ logits, const float * __restrict__ bias,
+        uint32_t T, uint32_t NE, uint32_t K, bool bias_logit, float routed_scale) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t lane = threadIdx.x;
+    const float *lt = logits + (uint64_t)t * NE;
+    int32_t *idx_t = top_idx + (uint64_t)t * K;
+    float *w_t = top_w + (uint64_t)t * K;
+
+    __shared__ uint32_t picked_idx[16];
+
+    float sc[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t e = lane + (i << 5u);
+        if (e < NE) {
+            const float lv = lt[e];
+            sc[i] = (bias_logit ? lv : sigmoidf(lv)) + bias[e];
+        } else {
+            sc[i] = -3.402823466e+38f;
+        }
+    }
+
+    for (uint32_t k = 0; k < K; k++) {
+        float best = sc[0];
+        uint32_t best_e = lane;
+#pragma unroll
+        for (uint32_t i = 1u; i < 16u; i++) {
+            const float s = sc[i];
+            const uint32_t e = lane + (i << 5u);
+            if (s > best || (s == best && e < best_e)) { best = s; best_e = e; }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, off);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_e, off);
+            if (ov > best || (ov == best && oi < best_e)) { best = ov; best_e = oi; }
+        }
+        if (lane == 0u) picked_idx[k] = best_e;
+        if ((best_e & 31u) == lane) {
+            const uint32_t wi = best_e >> 5u;
+#pragma unroll
+            for (uint32_t i = 0; i < 16u; i++) {
+                if (i == wi) sc[i] = -3.402823466e+38f;
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        float ls[16];
+        float mx = -3.402823466e+38f;
+        for (uint32_t k = 0; k < K; k++) {
+            ls[k] = logsigmoidf(lt[picked_idx[k]]);
+            if (ls[k] > mx) mx = ls[k];
+        }
+        float denom = 0.0f;
+        for (uint32_t k = 0; k < K; k++) {
+            ls[k] = expf(ls[k] - mx);
+            denom += ls[k];
+        }
+        const float mult = denom > 0.0f ? (routed_scale / denom) : 0.0f;
+        for (uint32_t k = 0; k < K; k++) {
+            idx_t[k] = (int32_t)picked_idx[k];
+            w_t[k] = ls[k] * mult;
+        }
+    }
+}
+
+__global__ void m5_build_umap_t1_kernel(int32_t * __restrict__ umap,
+        const int32_t * __restrict__ top_idx, uint32_t K) {
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) umap[0] = (int32_t)K;
+    if (tid < K) {
+        umap[1u + tid * 2u] = top_idx[tid];
+        umap[1u + tid * 2u + 1u] = (int32_t)(1u | (tid << 4u));
+    }
+}
+
 /* 14. Multi-quant dense matvec (4 warps per block = 128 threads) */
 template<int N_TOK>
 __global__ void __launch_bounds__(128, 4) m5_matmul_f32_vec_kernel(
@@ -3435,10 +3516,28 @@ extern "C" int ds4_gpu_m5_moe_router_tensor(
         !m5_gpu::has_bytes(logits, (uint64_t)n_tokens * n_experts * sizeof(float))) return 0;
     const float *bias = (const float *)m5_gpu::weight_ptr(model_map, model_size, bias_offset, (uint64_t)n_experts * sizeof(float));
     if (!bias) return 0;
+    static int router_warp_off = -1;
+    if (router_warp_off < 0) router_warp_off = getenv("DS4_M5_NO_ROUTER_WARP") != NULL ? 1 : 0;
+    if (!router_warp_off && n_experts <= 512u && top_k <= 16u) {
+        m5_gpu::moe_router_warp512_kernel<<<n_tokens, 32, 0, cuda_decode_stream()>>>(
+            (int32_t *)top_idx->ptr, (float *)top_w->ptr, (const float *)logits->ptr, bias,
+            n_tokens, n_experts, top_k, bias_logit, routed_scale);
+        return m5_gpu::ok_launch("Mistral 5 moe_router_warp512");
+    }
     m5_gpu::moe_router_kernel<<<n_tokens, 256, 0, cuda_decode_stream()>>>(
         (int32_t *)top_idx->ptr, (float *)top_w->ptr, (const float *)logits->ptr, bias,
         n_tokens, n_experts, top_k, bias_logit, routed_scale);
     return m5_gpu::ok_launch("Mistral 5 moe_router");
+}
+
+extern "C" int ds4_gpu_m5_build_umap_t1_tensor(
+        ds4_gpu_tensor *umap, const ds4_gpu_tensor *top_idx, uint32_t top_k) {
+    if (!umap || !top_idx || !top_k || top_k > 16u) return 0;
+    if (!m5_gpu::has_bytes(umap, (uint64_t)(1u + 2u * top_k) * sizeof(int32_t)) ||
+        !m5_gpu::has_bytes(top_idx, (uint64_t)top_k * sizeof(int32_t))) return 0;
+    m5_gpu::m5_build_umap_t1_kernel<<<1, 32, 0, cuda_decode_stream()>>>(
+        (int32_t *)umap->ptr, (const int32_t *)top_idx->ptr, top_k);
+    return m5_gpu::ok_launch("Mistral 5 build_umap_t1");
 }
 
 /* Routed-expert MMQ/MMVQ entries per weight type: MXFP4 (39) and Q3_K (11). */
