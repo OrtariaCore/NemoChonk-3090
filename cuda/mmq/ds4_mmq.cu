@@ -1481,8 +1481,10 @@ extern "C" int ds4_mmq_mxfp4_dense(
 
 static const int32_t *g_ds4_mmq_xmap = nullptr;
 static int g_ds4_mmq_moe_ncols_max = 0;
+static int g_ds4_mmq_q8_1_reuse = 0;
 extern "C" void ds4_mmq_set_moe_xmap(const int32_t *dev_map) { g_ds4_mmq_xmap = dev_map; }
 extern "C" void ds4_mmq_set_moe_ncols_max(int max_cols) { g_ds4_mmq_moe_ncols_max = max_cols; }
+extern "C" void ds4_mmq_set_q8_1_reuse(int reuse) { g_ds4_mmq_q8_1_reuse = reuse; }
 
 namespace {
 
@@ -3715,18 +3717,21 @@ int ds4_mmq_dense_vec_impl(
                                 sizeof(block_q8_1) / QK8_1;
     ggml_cuda_pool_alloc<char> src1_q8_1_pool;
     char *src1_q8_1_ptr = (char *)ds4_mmq_get_persistent_q81_scratch(dev, nbytes_q8_1, stream);
+    const bool reused_q8_1 = (g_ds4_mmq_q8_1_reuse != 0 && src1_q8_1_ptr != nullptr);
     if (!src1_q8_1_ptr) {
         src1_q8_1_pool.alloc(ctx->pool(), nbytes_q8_1);
         src1_q8_1_ptr = src1_q8_1_pool.get();
     }
 
     // Dense src1 layout: K innermost, N next; ne11=N, ne12=1, ne13=1.
-    quantize_row_q8_1_cuda(
-        X_f32, /*ids=*/nullptr, (void *)src1_q8_1_ptr,
-        type, /*ne00=*/K,
-        /*s11=*/(int64_t)K, /*s12=*/(int64_t)K * N, /*s13=*/(int64_t)K * N,
-        /*ne0=*/ne10_padded, /*ne1=*/N, /*ne2=*/1, /*ne3=*/1,
-        stream);
+    if (!reused_q8_1) {
+        quantize_row_q8_1_cuda(
+            X_f32, /*ids=*/nullptr, (void *)src1_q8_1_ptr,
+            type, /*ne00=*/K,
+            /*s11=*/(int64_t)K, /*s12=*/(int64_t)K * N, /*s13=*/(int64_t)K * N,
+            /*ne0=*/ne10_padded, /*ne1=*/N, /*ne2=*/1, /*ne3=*/1,
+            stream);
+    }
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -4909,6 +4914,67 @@ extern "C" int ds4_mmq_q4_K_moe_vec(
     return ds4_mmq_moe_vec_impl<GGML_TYPE_Q4_K>(
         "ds4_mmq_q4_K_moe_vec", W, X, ids, out, M, K,
         n_tokens, n_experts, n_expert_used, stream);
+}
+
+extern "C" int ds4_mmq_q3_K_moe_up_sqrelu_umap(
+        const void *W, const float *X, const int32_t *umap, float *out,
+        int M, int K, int n_tokens, int top_k, float clamp_scale, cudaStream_t stream) {
+    if (!W || !X || !umap || !out || K != 768 || n_tokens <= 0 || n_tokens > 4 || top_k <= 0 || top_k > 16) return -1;
+    const int dev = ggml_cuda_get_device();
+    ggml_backend_cuda_context *ctx = get_ctx_for_device(dev);
+    if (!ctx) return -1;
+    ds4_pool_set_stream(stream);
+    const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
+    const size_t nbytes_q8_1 = (size_t)n_tokens * ne10_padded * sizeof(block_q8_1) / QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
+    char *src1_q8_1_ptr = (char *)ds4_mmq_get_persistent_q81_scratch(dev, nbytes_q8_1, stream);
+    if (!src1_q8_1_ptr) {
+        src1_q8_1_pool.alloc(ctx->pool(), nbytes_q8_1);
+        src1_q8_1_ptr = src1_q8_1_pool.get();
+    }
+    quantize_row_q8_1_cuda(
+        X, nullptr, (void *)src1_q8_1_ptr, GGML_TYPE_Q3_K, K,
+        (int64_t)K, (int64_t)K, (int64_t)K * n_tokens,
+        ne10_padded, 1, n_tokens, 1, stream);
+    const int s01_row  = K / QK_K;
+    const int s02_chan = M * s01_row;
+    const int s11_y    = (int)(ne10_padded / QK8_1);
+    const int s1_dst   = M;
+    const int s2_dst   = top_k * M;
+    mul_mat_vec_q3_K_moe_up_umap_launch(
+        W, (const void *)src1_q8_1_ptr, umap, out,
+        K, M, n_tokens, top_k, s01_row, s11_y, s2_dst, s02_chan, s1_dst, clamp_scale, stream);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+extern "C" int ds4_mmq_q3_K_moe_down_umap(
+        const void *W, const float *X, const int32_t *umap, float *out,
+        int M, int K, int n_tokens, int top_k, cudaStream_t stream) {
+    if (!W || !X || !umap || !out || (K % 256) != 0 || n_tokens <= 0 || n_tokens > 4 || top_k <= 0 || top_k > 16) return -1;
+    const int dev = ggml_cuda_get_device();
+    ggml_backend_cuda_context *ctx = get_ctx_for_device(dev);
+    if (!ctx) return -1;
+    ds4_pool_set_stream(stream);
+    const int n_asgn = n_tokens * top_k;
+    const int64_t ne10_padded = GGML_PAD((int64_t)K, MATRIX_ROW_PADDING);
+    const size_t nbytes_q8_1 = (size_t)n_asgn * ne10_padded * sizeof(block_q8_1) / QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
+    char *src1_q8_1_ptr = (char *)ds4_mmq_get_persistent_q81_scratch(dev, nbytes_q8_1, stream);
+    if (!src1_q8_1_ptr) {
+        src1_q8_1_pool.alloc(ctx->pool(), nbytes_q8_1);
+        src1_q8_1_ptr = src1_q8_1_pool.get();
+    }
+    quantize_row_q8_1_cuda(
+        X, nullptr, (void *)src1_q8_1_ptr, GGML_TYPE_Q3_K, K,
+        (int64_t)K, (int64_t)K, (int64_t)K * n_asgn,
+        ne10_padded, 1, n_asgn, 1, stream);
+    const int s01_row  = K / QK_K;
+    const int s02_chan = M * s01_row;
+    const int s11_y    = (int)(ne10_padded / QK8_1);
+    mul_mat_vec_q3_K_moe_down_umap_launch(
+        W, (const void *)src1_q8_1_ptr, umap, out,
+        K, M, n_tokens, top_k, s01_row, s11_y, s02_chan, stream);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
 extern "C" int ds4_mmq_q3_K_moe_vec(

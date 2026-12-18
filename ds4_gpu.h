@@ -106,6 +106,8 @@ int ds4_gpu_m5_slots_upload_and_sync(ds4_gpu_tensor *slots_gpu,
                                      int use_graph_stream);
 void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offset_elems);
 void ds4_gpu_m5_set_moe_ncols_max(int max_cols);
+void ds4_gpu_m5_set_moe_umap(const ds4_gpu_tensor *map, uint64_t offset_elems);
+void ds4_gpu_m5_set_q8_1_reuse(int reuse);
 int ds4_gpu_m5_expert_fill(ds4_gpu_tensor *up_pool, ds4_gpu_tensor *dn_pool,
                            uint64_t up_bytes, uint64_t dn_bytes,
                            uint32_t n, const int32_t *vslot,

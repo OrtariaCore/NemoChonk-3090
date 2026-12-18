@@ -2757,6 +2757,7 @@ static bool m5_mmq_entries(uint32_t type, m5_mmq_moe_fn *vec, m5_mmq_moe_fn *vec
 }
 
 static bool g_m5_xmap_on = false;
+static const int32_t *g_m5_umap_dev = NULL;
 extern "C" void ds4_gpu_m5_set_moe_xmap(const ds4_gpu_tensor *map, uint64_t offset_elems) {
 #ifndef __HIP_PLATFORM_AMD__
     const int32_t *p = map ? ((const int32_t *)map->ptr + offset_elems) : NULL;
@@ -2773,6 +2774,20 @@ extern "C" void ds4_gpu_m5_set_moe_ncols_max(int max_cols) {
     (void)max_cols;
 #endif
 }
+extern "C" void ds4_gpu_m5_set_moe_umap(const ds4_gpu_tensor *map, uint64_t offset_elems) {
+#ifndef __HIP_PLATFORM_AMD__
+    g_m5_umap_dev = map ? ((const int32_t *)map->ptr + offset_elems) : NULL;
+#else
+    (void)map; (void)offset_elems;
+#endif
+}
+extern "C" void ds4_gpu_m5_set_q8_1_reuse(int reuse) {
+#ifndef __HIP_PLATFORM_AMD__
+    ds4_mmq_set_q8_1_reuse(reuse);
+#else
+    (void)reuse;
+#endif
+}
 
 static int m5_try_mxfp4_mmq_up(
         float *h_out, const float *latent, const int32_t *ids, const void *W,
@@ -2782,6 +2797,14 @@ static int m5_try_mxfp4_mmq_up(
     if (!m5_mmq_entries(type, &vec_fn, &vec_exact_fn, &mmq_fn, &ds_fn)) return 0;
     if ((latent_dim % 256u) != 0u || !cuda_use_mxfp4_mmq()) return 0;
     const cudaStream_t stream = cuda_decode_stream();
+#ifndef __HIP_PLATFORM_AMD__
+    if (type == 11u && g_m5_umap_dev != NULL && n_tokens <= 4u && top_k <= 16u && latent_dim == 768u) {
+        if (ds4_mmq_q3_K_moe_up_sqrelu_umap(W, latent, g_m5_umap_dev, h_out,
+                (int)ff_exp, (int)latent_dim, (int)n_tokens, (int)top_k, clamp_scale, stream) == 0) {
+            return m5_gpu::ok_launch("Mistral 5 moe_up_q3k_umap_sqrelu") ? 1 : -1;
+        }
+    }
+#endif
     int rc = -1;
     if (n_tokens > 1u && n_tokens <= 8u && m5_gpu::g_m5_exact) {
         /* Single batched launch of the 4-warp ncols_dst == 1 kernel across grid.z = n_tokens:
@@ -2812,6 +2835,15 @@ static int m5_try_mxfp4_mmq_down(
     const size_t need = (size_t)n_tokens * top_k * latent_dim * sizeof(float);
     float *scratch = m5_gpu::mmq_down_scratch(need, stream);
     if (n_tokens <= 8u) {
+#ifndef __HIP_PLATFORM_AMD__
+        if (type == 11u && g_m5_umap_dev != NULL && n_tokens <= 4u && top_k <= 16u && scratch &&
+            ds4_mmq_q3_K_moe_down_umap(W, h_in, g_m5_umap_dev, scratch,
+                (int)latent_dim, (int)ff_exp, (int)n_tokens, (int)top_k, stream) == 0) {
+            m5_gpu::moe_down_weighted_sum_kernel<<<dim3((latent_dim + 255u) / 256u, n_tokens), 256, 0, stream>>>(
+                out, scratch, ids, top_w, n_tokens, top_k, latent_dim);
+            return m5_gpu::ok_launch("Mistral 5 moe_down_q3k_umap_sum") ? 1 : -1;
+        }
+#endif
         /* Parallel across all n_tokens*top_k expert slots (~6x faster than serial qwarp32)! */
         if (scratch && vec_fn(W, h_in, ids, scratch,
                 (int)latent_dim, (int)ff_exp, (int)(n_tokens * top_k), (int)n_experts, 1, stream) == 0) {

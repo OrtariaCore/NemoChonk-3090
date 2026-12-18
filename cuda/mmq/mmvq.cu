@@ -1132,6 +1132,212 @@ void mul_mat_vec_q_moe_exact_switch_type(
     }
 }
 
+static __device__ __forceinline__ float mmvq_clamp_sqreluf(float x, float clamp_scale) {
+    if (!isfinite(x)) return 0.0f;
+    if (clamp_scale > 0.0f) x = clamp_scale * tanhf(x / clamp_scale);
+    return x > 0.0f ? x * x : 0.0f;
+}
+
+static __device__ __forceinline__ void q3_K_load_decode(
+        const block_q3_K * __restrict__ bq, int iqs, int bq8_offset, int scale_offset,
+        float & d3, int vi[QR3_K], int sc[QR3_K]) {
+    d3 = (float)bq->d;
+    const int vl = get_int_b2(bq->qs, iqs);
+    const int vh = ~get_int_b2(bq->hmask, iqs & 7) >> bq8_offset;
+#pragma unroll
+    for (int i = 0; i < QR3_K; ++i) {
+        const int isc = scale_offset + 2 * i;
+        const int isc_low = isc % (QK_K / 32);
+        const int sc_shift_low = 4 * (isc / (QK_K / 32));
+        const int sc_low = (bq->scales[isc_low] >> sc_shift_low) & 0xF;
+        const int isc_high = isc % (QK_K / 64);
+        const int sc_shift_high = 2 * (isc / (QK_K / 64));
+        const int sc_high = ((bq->scales[(QK_K / 32) + isc_high] >> sc_shift_high) & 3) << 4;
+        sc[i] = (sc_low | sc_high) - 32;
+        const int vil = (vl >> (2 * i)) & 0x03030303;
+        const int vih = ((vh >> i) << 2) & 0x04040404;
+        vi[i] = __vsubss4(vil, vih);
+    }
+}
+
+static __device__ __forceinline__ float q3_K_dot_decoded(
+        const block_q8_1 * __restrict__ bq8_1, int iqs, int bq8_offset,
+        float d3, const int vi[QR3_K], const int sc[QR3_K]) {
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR3_K; ++i) {
+        const int u = get_int_b4(bq8_1[bq8_offset + i].qs, iqs % QI8_1);
+        const float d8 = __low2float(bq8_1[bq8_offset + i].ds);
+        sumf += d8 * (ggml_cuda_dp4a(vi[i], u, 0) * sc[i]);
+    }
+    return d3 * sumf;
+}
+
+/* High-occupancy 16-thread half-warp Q3_K MoE UP + fused clamped ReLU^2 kernel for K == 768 (3 blocks).
+ * Block: (32, 4) = 4 warps = 8 half-warps = 8 rows per block. Zero idle threads, zero smem, zero barriers.
+ * Deduplicates shared experts across T=1..4 via umap while preserving bit-exact T=1 reduction order. */
+__launch_bounds__(128, 4)
+static __global__ void mul_mat_vec_q3_K_moe_up_k768_umap_kernel(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        const int32_t * __restrict__ umap, float * __restrict__ dst,
+        const uint32_t nrows_x, const uint32_t stride_row_x,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst,
+        const uint32_t stride_channel_x, const uint32_t stride_channel_dst,
+        const float clamp_scale) {
+    const uint32_t u = blockIdx.y;
+    if (u >= (uint32_t)umap[0]) return;
+    const uint32_t hw  = (threadIdx.y << 1u) | (threadIdx.x >> 4u); /* 0..7 */
+    const uint32_t row = blockIdx.x * 8u + hw;
+    if (row >= nrows_x) return;
+
+    const int iqs = (int)(threadIdx.x & 15u);
+    const int32_t vslot = umap[1u + u * 2u];
+    const uint32_t packed = (uint32_t)umap[1u + u * 2u + 1u];
+    const uint32_t tok_mask = packed & 0xFu;
+
+    if (vslot < 0) {
+        if (iqs == 0) {
+#pragma unroll
+            for (uint32_t t = 0; t < 4u; t++) {
+                if (tok_mask & (1u << t)) {
+                    const uint32_t slot = (packed >> (4u + 4u * t)) & 0xFu;
+                    dst[t * stride_col_dst + slot * stride_channel_dst + row] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const int bq8_offset = QR3_K * (iqs / (QI3_K / 2));
+    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1 / 2);
+    const block_q3_K *bw = (const block_q3_K *)vx + (size_t)vslot * stride_channel_x + (size_t)row * stride_row_x;
+    const block_q8_1 *y_base = (const block_q8_1 *)vy;
+
+    /* Load & decode all 3 Q3_K weight blocks ONCE into registers */
+    float d0, d1, d2;
+    int vi0[QR3_K], sc0[QR3_K];
+    int vi1[QR3_K], sc1[QR3_K];
+    int vi2[QR3_K], sc2[QR3_K];
+    q3_K_load_decode(&bw[0], iqs, bq8_offset, scale_offset, d0, vi0, sc0);
+    q3_K_load_decode(&bw[1], iqs, bq8_offset, scale_offset, d1, vi1, sc1);
+    q3_K_load_decode(&bw[2], iqs, bq8_offset, scale_offset, d2, vi2, sc2);
+
+    /* Compute dot products for every active token sharing this expert */
+#pragma unroll
+    for (uint32_t t = 0; t < 4u; t++) {
+        if (tok_mask & (1u << t)) {
+            const block_q8_1 *yt = y_base + (size_t)t * stride_col_y;
+            const float p0 = q3_K_dot_decoded(yt + 0,  iqs, bq8_offset, d0, vi0, sc0);
+            const float p1 = q3_K_dot_decoded(yt + 8,  iqs, bq8_offset, d1, vi1, sc1);
+            const float p2 = q3_K_dot_decoded(yt + 16, iqs, bq8_offset, d2, vi2, sc2);
+            /* Exact T=1 4-warp mul_mat_vec_q reduction order: ((p0 + p2) + p1) then 16-lane xor reduce */
+            float sum = __fadd_rn(__fadd_rn(p0, p2), p1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 8);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 4);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            if (iqs == 0) {
+                const uint32_t slot = (packed >> (4u + 4u * t)) & 0xFu;
+                dst[t * stride_col_dst + slot * stride_channel_dst + row] = mmvq_clamp_sqreluf(sum, clamp_scale);
+            }
+        }
+    }
+}
+
+/* High-occupancy 1-warp-per-row Q3_K MoE DOWN kernel with shared-expert deduplication via umap.
+ * Block: (32, 4) = 4 warps = 4 rows per block. Single launch for all T*top_k assignments.
+ * Bit-identical reduction order to mul_mat_vec_q_moe. */
+__launch_bounds__(128, 4)
+static __global__ void mul_mat_vec_q3_K_moe_down_umap_kernel(
+        const void * __restrict__ vx, const void * __restrict__ vy,
+        const int32_t * __restrict__ umap, float * __restrict__ dst,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t top_k,
+        const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t stride_channel_x) {
+    const uint32_t u = blockIdx.y;
+    if (u >= (uint32_t)umap[0]) return;
+    const uint32_t row = blockIdx.x * 4u + threadIdx.y;
+    if (row >= nrows_x) return;
+
+    const int lane = (int)threadIdx.x;
+    const int iqs  = lane & 15;
+    const int kb0  = lane >> 4; /* 0 for lanes 0..15, 1 for lanes 16..31 */
+    const int32_t vslot = umap[1u + u * 2u];
+    const uint32_t packed = (uint32_t)umap[1u + u * 2u + 1u];
+    const uint32_t tok_mask = packed & 0xFu;
+
+    uint32_t act_asgn[4];
+    int n_act = 0;
+#pragma unroll
+    for (uint32_t t = 0; t < 4u; t++) {
+        if (tok_mask & (1u << t)) {
+            const uint32_t slot = (packed >> (4u + 4u * t)) & 0xFu;
+            act_asgn[n_act++] = t * top_k + slot;
+        }
+    }
+
+    if (vslot < 0) {
+        if (lane == 0) {
+            for (int a = 0; a < n_act; a++) {
+                dst[(size_t)act_asgn[a] * nrows_x + row] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const int bq8_offset = QR3_K * (iqs / (QI3_K / 2));
+    const int scale_offset = iqs - iqs % QI8_1 + (iqs % QI8_1) / (QI8_1 / 2);
+    const block_q3_K *bw = (const block_q3_K *)vx + (size_t)vslot * stride_channel_x + (size_t)row * stride_row_x;
+    const block_q8_1 *y_base = (const block_q8_1 *)vy;
+    const int blocks_per_row_x = (int)(ncols_x / QK_K);
+
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int kb = kb0; kb < blocks_per_row_x; kb += 2) {
+        float d3;
+        int vi[QR3_K], sc[QR3_K];
+        q3_K_load_decode(&bw[kb], iqs, bq8_offset, scale_offset, d3, vi, sc);
+        const int kby = kb * (QK_K / QK8_1);
+        for (int a = 0; a < n_act; a++) {
+            const block_q8_1 *ya = y_base + (size_t)act_asgn[a] * stride_col_y + kby;
+            acc[a] += q3_K_dot_decoded(ya, iqs, bq8_offset, d3, vi, sc);
+        }
+    }
+
+    for (int a = 0; a < n_act; a++) {
+        acc[a] = warp_reduce_sum<32>(acc[a]);
+        if (lane == 0) {
+            dst[(size_t)act_asgn[a] * nrows_x + row] = isfinite(acc[a]) ? acc[a] : 0.0f;
+        }
+    }
+}
+
+void mul_mat_vec_q3_K_moe_up_umap_launch(
+        const void * vx, const void * vy, const int32_t * umap, float * dst,
+        const int ncols_x, const int nrows_x, const int n_tokens, const int top_k,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        const int stride_channel_x, const int stride_channel_dst,
+        const float clamp_scale, cudaStream_t stream) {
+    (void)ncols_x;
+    const dim3 grid((nrows_x + 7) / 8, n_tokens * top_k, 1);
+    const dim3 blk(32, 4, 1);
+    mul_mat_vec_q3_K_moe_up_k768_umap_kernel<<<grid, blk, 0, stream>>>(
+        vx, vy, umap, dst, (uint32_t)nrows_x, (uint32_t)stride_row_x,
+        (uint32_t)stride_col_y, (uint32_t)stride_col_dst,
+        (uint32_t)stride_channel_x, (uint32_t)stride_channel_dst, clamp_scale);
+}
+
+void mul_mat_vec_q3_K_moe_down_umap_launch(
+        const void * vx, const void * vy, const int32_t * umap, float * dst,
+        const int ncols_x, const int nrows_x, const int n_tokens, const int top_k,
+        const int stride_row_x, const int stride_col_y,
+        const int stride_channel_x, cudaStream_t stream) {
+    const dim3 grid((nrows_x + 3) / 4, n_tokens * top_k, 1);
+    const dim3 blk(32, 4, 1);
+    mul_mat_vec_q3_K_moe_down_umap_kernel<<<grid, blk, 0, stream>>>(
+        vx, vy, umap, dst, (uint32_t)ncols_x, (uint32_t)nrows_x, (uint32_t)top_k,
+        (uint32_t)stride_row_x, (uint32_t)stride_col_y, (uint32_t)stride_channel_x);
+}
+
 // ds4: ggml-graph entry points elided.  ds4 calls mul_mat_vec_q_switch_type
 // (above) directly through ds4_mmq.cu and never builds ggml_tensor structs.
 // Re-enable with DS4_MMVQ_INCLUDE_GGML_ENTRIES if the full upstream entries
