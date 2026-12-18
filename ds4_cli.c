@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
@@ -897,6 +898,71 @@ static int run_logits_dump(ds4_engine *engine, const cli_config *cfg, const ds4_
     return 0;
 }
 
+/* Portable IEEE-754 binary32 -> binary16 conversion (round-to-nearest-even,
+ * bit-level so immune to -ffast-math). Clamps finite values to [-65504, 65504]
+ * and maps non-finite values to -65504 (used for shifted log-probabilities). */
+static uint16_t cli_f32_to_f16_clamped(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const uint32_t exp = (u >> 23) & 0xFFu;
+    const uint32_t mant = u & 0x007FFFFFu;
+    if (exp == 0xFFu) {
+        /* NaN or Inf -> -65504.0 (0xFBFF) */
+        return 0xFBFFu;
+    }
+    int32_t e = (int32_t)exp - 127 + 15;
+    if (e >= 31) {
+        /* Clamp magnitude to 65504.0 (0x7BFF) */
+        return (uint16_t)(sign | 0x7BFFu);
+    }
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)sign;
+        uint32_t m = mant | 0x00800000u;
+        int shift = 14 - e;
+        uint32_t half_ulp = 1u << (shift - 1);
+        uint32_t rem_mask = (1u << shift) - 1u;
+        uint32_t rounded = (m >> shift) + (((m & rem_mask) > half_ulp ||
+                           ((m & rem_mask) == half_ulp && ((m >> shift) & 1u))) ? 1u : 0u);
+        return (uint16_t)(sign | rounded);
+    }
+    uint32_t h_mant = mant >> 13;
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u))) {
+        h_mant++;
+        if (h_mant == 0x0400u) {
+            h_mant = 0;
+            e++;
+            if (e >= 31) return (uint16_t)(sign | 0x7BFFu);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)e << 10) | h_mant);
+}
+
+static bool cli_f32_is_finite_bits(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, sizeof(u));
+    return ((u >> 23) & 0xFFu) != 0xFFu;
+}
+
+typedef struct {
+    char     magic[4];      /* "DS4L" */
+    uint32_t version;       /* 1 */
+    uint32_t n_vocab;       /* vocab size */
+    uint32_t n_steps;       /* filled on close */
+    uint32_t dtype;         /* 16 = fp16 max-shifted, 32 = fp32 raw */
+    uint32_t flags;         /* bit 0: max-shifted, bit 1: teacher-forced */
+    int32_t  prompt_tokens;
+    uint32_t reserved;
+} cli_logits_file_hdr;
+
+typedef struct {
+    int32_t step_idx;
+    int32_t selected_id;
+    int32_t forced_id;
+    float   max_logit;
+} cli_logits_step_hdr;
+
 static int run_logprob_dump_one(ds4_engine *engine, ds4_session *session, const cli_config *cfg,
                                 const ds4_tokens *prompt, const char *out_path,
                                 const char *force_path, int n_predict_override) {
@@ -947,26 +1013,134 @@ static int run_logprob_dump_one(ds4_engine *engine, ds4_session *session, const 
     if (force_path && force_path[0]) {
         FILE *ff = fopen(force_path, "rb");
         if (!ff) {
-            fprintf(stderr, "ds4: cannot open DS4_LOGPROBS_FORCE=%s\n", force_path);
-        } else {
-            int cap = 0, v;
-            while (fscanf(ff, "%d", &v) == 1) {
-                if (n_forced == cap) {
-                    cap = cap ? cap * 2 : 256;
-                    int *nf = realloc(forced, (size_t)cap * sizeof(*forced));
-                    if (!nf) break;
-                    forced = nf;
+            fprintf(stderr, "ds4: FATAL cannot open DS4_LOGPROBS_FORCE=%s\n", force_path);
+            free(scores);
+            fclose(fp);
+            return 1;
+        }
+        int cap = 0, v;
+        while (fscanf(ff, "%d", &v) == 1) {
+            if (n_forced == cap) {
+                cap = cap ? cap * 2 : 256;
+                int *nf = realloc(forced, (size_t)cap * sizeof(*forced));
+                if (!nf) {
+                    fclose(ff);
+                    free(forced);
+                    free(scores);
+                    fclose(fp);
+                    return 1;
                 }
-                forced[n_forced++] = v;
+                forced = nf;
             }
-            fclose(ff);
-            if (max_tokens > n_forced) max_tokens = n_forced;
-            fprintf(stderr, "ds4: logprob dump teacher-forced on %d tokens\n", n_forced);
+            forced[n_forced++] = v;
+        }
+        fclose(ff);
+        if (n_forced <= 0) {
+            fprintf(stderr, "ds4: FATAL empty DS4_LOGPROBS_FORCE=%s\n", force_path);
+            free(forced);
+            free(scores);
+            fclose(fp);
+            return 1;
+        }
+        if (max_tokens > n_forced) max_tokens = n_forced;
+        fprintf(stderr, "ds4: logprob dump teacher-forced on %d tokens\n", n_forced);
+    }
+
+    /* Opt-in full-vocabulary logits binary dump (DS4_DUMP_LOGITS_DIR=<dir>).
+     * Completely inactive unless env var is set; leaves default outputs unchanged. */
+    FILE *lfp = NULL;
+    float *logits_f32 = NULL;
+    uint16_t *logits_f16 = NULL;
+    int logits_vocab = 0;
+    bool logits_use_f32 = false;
+    cli_logits_file_hdr lhdr;
+    memset(&lhdr, 0, sizeof(lhdr));
+    const char *logits_dir = getenv("DS4_DUMP_LOGITS_DIR");
+    const bool logits_forced_only = cli_env_flag_enabled("DS4_DUMP_LOGITS_FORCED_ONLY", false);
+    if (logits_dir && logits_dir[0] && (!logits_forced_only || forced != NULL)) {
+        logits_vocab = ds4_engine_vocab_size(engine);
+        logits_use_f32 = cli_env_flag_enabled("DS4_DUMP_LOGITS_F32", false);
+        const char *slash = strrchr(out_path, '/');
+        const char *base = slash ? slash + 1 : out_path;
+        size_t blen = strlen(base);
+        if (blen > 5 && strcmp(base + blen - 5, ".json") == 0) blen -= 5;
+        char lpath[4096];
+        int nw = snprintf(lpath, sizeof(lpath), "%s/%.*s.logits.bin",
+                          logits_dir, (int)blen, base);
+        if (nw <= 0 || (size_t)nw >= sizeof(lpath)) {
+            fprintf(stderr, "ds4: logits dump path too long\n");
+            free(forced); free(scores); fclose(fp);
+            return 1;
+        }
+        lfp = fopen(lpath, "wb");
+        if (!lfp) {
+            fprintf(stderr, "ds4: failed to open logits dump file %s: %s\n", lpath, strerror(errno));
+            free(forced); free(scores); fclose(fp);
+            return 1;
+        }
+        setvbuf(lfp, NULL, _IOFBF, 1 << 20);
+        logits_f32 = malloc((size_t)logits_vocab * sizeof(float));
+        if (!logits_use_f32) logits_f16 = malloc((size_t)logits_vocab * sizeof(uint16_t));
+        if (!logits_f32 || (!logits_use_f32 && !logits_f16)) {
+            fprintf(stderr, "ds4: OOM allocating logits dump buffer\n");
+            fclose(lfp); free(logits_f32); free(logits_f16); free(forced); free(scores); fclose(fp);
+            return 1;
+        }
+        memcpy(lhdr.magic, "DS4L", 4);
+        lhdr.version = 1u;
+        lhdr.n_vocab = (uint32_t)logits_vocab;
+        lhdr.n_steps = 0u;
+        lhdr.dtype = logits_use_f32 ? 32u : 16u;
+        lhdr.flags = (logits_use_f32 ? 0u : 1u) | (forced ? 2u : 0u);
+        lhdr.prompt_tokens = prompt->len;
+        lhdr.reserved = 0u;
+        if (fwrite(&lhdr, sizeof(lhdr), 1, lfp) != 1) {
+            fprintf(stderr, "ds4: failed to write logits header to %s\n", lpath);
+            fclose(lfp); free(logits_f32); free(logits_f16); free(forced); free(scores); fclose(fp);
+            return 1;
         }
     }
+
     for (; generated < max_tokens; generated++) {
         int n = ds4_session_top_logprobs(session, scores, k);
         int token = ds4_session_argmax(session);
+        const int sel_token = token;
+        const int f_token = forced ? forced[generated] : -1;
+        if (lfp) {
+            if (ds4_session_copy_logits(session, logits_f32, logits_vocab) != logits_vocab) {
+                fprintf(stderr, "ds4: ds4_session_copy_logits failed at step %d\n", generated);
+                fclose(lfp); free(logits_f32); free(logits_f16); free(forced); free(scores); fclose(fp);
+                return 1;
+            }
+            float max_l = -3.402823466e+38f;
+            for (int i = 0; i < logits_vocab; i++) {
+                const float v = logits_f32[i];
+                if (cli_f32_is_finite_bits(v) && v > max_l) max_l = v;
+            }
+            cli_logits_step_hdr shdr;
+            shdr.step_idx = generated;
+            shdr.selected_id = sel_token;
+            shdr.forced_id = f_token;
+            shdr.max_logit = max_l;
+            bool wok = (fwrite(&shdr, sizeof(shdr), 1, lfp) == 1);
+            if (wok) {
+                if (logits_use_f32) {
+                    wok = (fwrite(logits_f32, sizeof(float), (size_t)logits_vocab, lfp) == (size_t)logits_vocab);
+                } else {
+                    for (int i = 0; i < logits_vocab; i++) {
+                        const float v = logits_f32[i];
+                        const float shifted = cli_f32_is_finite_bits(v) ? (v - max_l) : -65504.0f;
+                        logits_f16[i] = cli_f32_to_f16_clamped(shifted);
+                    }
+                    wok = (fwrite(logits_f16, sizeof(uint16_t), (size_t)logits_vocab, lfp) == (size_t)logits_vocab);
+                }
+            }
+            if (!wok) {
+                fprintf(stderr, "ds4: failed writing logits payload at step %d\n", generated);
+                fclose(lfp); free(logits_f32); free(logits_f16); free(forced); free(scores); fclose(fp);
+                return 1;
+            }
+        }
         if (generated) fputs(",\n", fp);
         fprintf(fp, "    {\"step\":%d,\"selected\":", generated);
         json_write_token(fp, engine, token);
@@ -984,14 +1158,44 @@ static int run_logprob_dump_one(ds4_engine *engine, ds4_session *session, const 
         }
         fputs("]}", fp);
 
-        if (ds4_token_is_stop(engine, token)) break;
+        if (ds4_token_is_stop(engine, token)) {
+            generated++;
+            break;
+        }
         if (eval_generated(session, cfg, token, generated + 1, err, sizeof(err)) != 0) {
             fprintf(stderr, "ds4: decode failed while dumping logprobs: %s\n", err);
+            if (lfp) fclose(lfp);
+            free(logits_f32);
+            free(logits_f16);
             free(forced);
             free(scores);
             fclose(fp);
             return 1;
         }
+    }
+    if (lfp) {
+        lhdr.n_steps = (uint32_t)generated;
+        if (fseek(lfp, 0, SEEK_SET) != 0 || fwrite(&lhdr, sizeof(lhdr), 1, lfp) != 1 || fflush(lfp) != 0) {
+            fprintf(stderr, "ds4: failed finalizing logits file header\n");
+            fclose(lfp); free(logits_f32); free(logits_f16); free(forced); free(scores); fclose(fp);
+            return 1;
+        }
+#ifdef __linux__
+        {
+            int lfd = fileno(lfp);
+            if (lfd >= 0) {
+                (void)fdatasync(lfd);
+                (void)posix_fadvise(lfd, 0, 0, POSIX_FADV_DONTNEED);
+            }
+        }
+#endif
+        if (fclose(lfp) != 0) {
+            fprintf(stderr, "ds4: failed closing logits file\n");
+            free(logits_f32); free(logits_f16); free(forced); free(scores); fclose(fp);
+            return 1;
+        }
+        free(logits_f32);
+        free(logits_f16);
     }
     free(forced);
     fputs("\n  ]\n}\n", fp);

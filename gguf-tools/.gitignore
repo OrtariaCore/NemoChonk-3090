@@ -1,6 +1,7 @@
 deepseek4-quantize
 gguf-requantize-dense
 libm5_q3k_gptq.so
+libm5_exact_kld.so
 quality-testing/score_official
 quality-testing/score_llama
 quality-testing/data/*
