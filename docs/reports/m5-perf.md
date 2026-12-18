@@ -9,7 +9,7 @@
 
 ## 0. Résultat
 
-**Génération : 16 → 63–64 tok/s (×3.9)**, conditions du brief : prompt de code, ctx 8192, temp 0, à chaud.
+**Génération : 16 → 63–64 tok/s (×4)**, conditions du brief : prompt de code, ctx 8192, temp 0, à chaud.
 
 - Les sorties sont **bit-identiques** à la référence (top-1 100 %, KLD 0) : l'objectif de 50 tok/s est atteint **sans aucune perte de qualité**.
 - **Avec un vrai prompt rempli de 8K** (Promessi Sposi + fait au début) : **52–57 tok/s**, prefill **540–565 tok/s**, fait retrouvé.
