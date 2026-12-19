@@ -1,0 +1,21 @@
+{
+  "base_url": "https://openrouter.ai/api/v1",
+  "parameters": {
+    "temperature": 0,
+    "seed": 191226,
+    "max_tokens": 4096,
+    "stream": false,
+    "model": "mistralai/mistral-5-nano",
+    "reasoning": {
+      "effort": "minimal"
+    },
+    "provider": {
+      "only": [
+        "mistral"
+      ],
+      "allow_fallbacks": false
+    }
+  },
+  "corpus_sha256": "69a2faccbbd61e252d8d6fd6916da9daa9143c3d97a6f13ce84b7c604ba44c15",
+  "backend": "openrouter"
+}

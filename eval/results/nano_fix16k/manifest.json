@@ -1,0 +1,13 @@
+{
+  "base_url": "http://127.0.0.1:8080/v1",
+  "parameters": {
+    "temperature": 0,
+    "seed": 191226,
+    "max_tokens": 16384,
+    "stream": false,
+    "model": "mistral-5-nano",
+    "thinking": false
+  },
+  "corpus_sha256": "69a2faccbbd61e252d8d6fd6916da9daa9143c3d97a6f13ce84b7c604ba44c15",
+  "backend": "ds4"
+}

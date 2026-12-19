@@ -1,0 +1,10 @@
+{
+  "model": "mistralai/mistral-5-nano",
+  "provider": "Mistral",
+  "purpose": "Contrôle du réglage avant les 60 tâches. Comptage hors série.",
+  "essais": [
+    {"reasoning":{"enabled":false},"status":400,"message":"Reasoning is mandatory for this endpoint and cannot be disabled."},
+    {"reasoning":{"effort":"none"},"status":400,"message":"Reasoning is mandatory for this endpoint and cannot be disabled."},
+    {"reasoning":{"effort":"minimal"},"status":200,"prompt_tokens":42,"completion_tokens":35,"reasoning_tokens":31,"cost_usd":0.000007455}
+  ]
+}
