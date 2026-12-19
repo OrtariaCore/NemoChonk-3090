@@ -46948,6 +46948,29 @@ static qwen4_char_info qwen4_char_at(const char *s, uint64_t len, uint64_t pos) 
     return c;
 }
 
+/* Tekken v15 splits each Unicode number run into groups of three from
+ * the right, e.g. 12345 -> 12, 345. Count once so long runs stay linear. */
+static uint64_t tekken_emit_number(const ds4_vocab *vocab, const char *text, uint64_t len,
+                                   uint64_t start, uint64_t end, token_vec *out) {
+    uint64_t count = 1;  /* end is just past the first number */
+    while (end < len) {
+        const qwen4_char_info c = qwen4_char_at(text, len, end);
+        if (!c.number) break;
+        end = c.next;
+        count++;
+    }
+
+    unsigned width = 1u + (unsigned)((count - 1) % 3);
+    while (start < end) {
+        uint64_t pos = start;
+        for (unsigned i = 0; i < width; i++) pos = next_utf8_char(text, end, pos);
+        bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+        start = pos;
+        width = 3;
+    }
+    return end;
+}
+
 /* Qwen3.8 pre-tokenization (tokenizer.ggml.pre = "qwen35"), the ordered
  * alternation
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} |
@@ -47003,8 +47026,12 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
         }
 
         if (cur.number) {
-            pos = cur.next;
-            bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+            if (ds4_model_is_mistral5()) {
+                pos = tekken_emit_number(vocab, text, len, start, cur.next, out);
+            } else {
+                pos = cur.next;
+                bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
+            }
             continue;
         }
 
