@@ -371,6 +371,28 @@ def test_tokenizer_and_generation(tmp: str) -> None:
     assert ids_nothink == ids_think[:-1], (ids_nothink, ids_think)
     print(f"[PASS] tekken_chat_template: think_len={len(ids_think)} nothink_len={len(ids_nothink)}")
 
+    # A frozen prompt for logprob comparison already includes the chat template.
+    ids_path = os.path.join(tmp, "prompt.ids")
+    batch = os.path.join(tmp, "batch.tsv")
+    dump = os.path.join(tmp, "logprobs.json")
+    replay = os.path.join(tmp, "replay.json")
+    args = [DS4_BIN, "--cpu", "-m", gguf_path, "--system", "Be concise.", "-p", "Hello world",
+            "--nothink", "-n", "4", "--ctx", "64", "--dump-logprobs", dump]
+    with open(batch, "w") as fp:
+        fp.write(f"{ids_path}\t{replay}\n")
+    with open(ids_path, "w") as fp:
+        fp.write("\n".join(map(str, ids_nothink)))
+    run(args, env=lock_env)
+    replay_env = {**lock_env, "DS4_LOGPROBS_BATCH": batch, "DS4_LOGPROBS_BATCH_IDS": "1"}
+    run(args, env=replay_env)
+    with open(dump) as before, open(replay) as after:
+        assert json.load(before) == json.load(after)
+    with open(ids_path, "a") as fp:
+        fp.write(" 99999999")
+    bad = subprocess.run(args, env={**os.environ, **replay_env}, capture_output=True, timeout=30)
+    assert bad.returncode != 0 and b"invalid prompt token IDs" in bad.stderr
+    print("[PASS] frozen prompt logprobs and invalid token rejection")
+
     # 3. Live --cpu autoregressive generation via ds4_session (greedy --temp 0)
     p_gen = run(
         [DS4_BIN, "--cpu", "-m", gguf_path, "-p", "Hello world", "--nothink", "-n", "6", "--temp", "0", "--ctx", "64"],

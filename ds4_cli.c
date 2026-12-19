@@ -1208,6 +1208,26 @@ static int run_logprob_dump_one(ds4_engine *engine, ds4_session *session, const 
     return 0;
 }
 
+/* Replay complete prompts (including chat markers) when checking an archived
+ * logits baseline across tokenizer changes. The continuation is still supplied
+ * separately in the batch's teacher-forcing column. */
+static bool cli_logprob_prompt_ids(const char *text, int vocab, int ctx, ds4_tokens *out) {
+    while (*text) {
+        if (isspace((unsigned char)*text)) {
+            text++;
+            continue;
+        }
+        if (!isdigit((unsigned char)*text) || out->len >= ctx) return false;
+        char *end;
+        errno = 0;
+        long id = strtol(text, &end, 10);
+        if (errno || id < 0 || id >= vocab || (*end && !isspace((unsigned char)*end))) return false;
+        ds4_tokens_push(out, (int)id);
+        text = end;
+    }
+    return out->len > 0;
+}
+
 static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
@@ -1253,10 +1273,20 @@ static int run_logprob_dump(ds4_engine *engine, const cli_config *cfg, const ds4
                 if (!fpath[0] || !strcmp(fpath, "-")) fpath = NULL;
             }
             char *ptext = read_prompt_file(pfile, true);
-            cli_generation_options gopt = cfg->gen;
-            gopt.prompt = ptext;
             ds4_tokens ptoks = {0};
-            build_prompt(engine, &gopt, &ptoks);
+            if (cli_env_flag_enabled("DS4_LOGPROBS_BATCH_IDS", false)) {
+                if (!cli_logprob_prompt_ids(ptext, ds4_engine_vocab_size(engine), cfg->gen.ctx_size, &ptoks)) {
+                    fprintf(stderr, "ds4: invalid prompt token IDs in %s\n", pfile);
+                    free(ptext);
+                    ds4_tokens_free(&ptoks);
+                    rc = 1;
+                    break;
+                }
+            } else {
+                cli_generation_options gopt = cfg->gen;
+                gopt.prompt = ptext;
+                build_prompt(engine, &gopt, &ptoks);
+            }
             free(ptext);
             ds4_session_invalidate(session);
             idx++;
