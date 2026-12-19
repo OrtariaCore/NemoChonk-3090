@@ -46003,6 +46003,8 @@ struct ds4_vocab {
     int inst_end_id;
     int sys_start_id;
     int sys_end_id;
+    int settings_start_id;
+    int settings_end_id;
     bool tiktoken_bpe;
     int tiktoken_bpe_min_id;
     int tiktoken_bpe_max_id;
@@ -47256,6 +47258,8 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->inst_end_id = -1;
     vocab->sys_start_id = -1;
     vocab->sys_end_id = -1;
+    vocab->settings_start_id = -1;
+    vocab->settings_end_id = -1;
     vocab->tiktoken_bpe_min_id = 0;
     vocab->tiktoken_bpe_max_id = vocab->n_vocab;
 
@@ -47274,6 +47278,8 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->inst_end_id = vocab_lookup_optional(vocab, "[/INST]");
         vocab->sys_start_id = vocab_lookup_optional(vocab, "[SYSTEM_PROMPT]");
         vocab->sys_end_id = vocab_lookup_optional(vocab, "[/SYSTEM_PROMPT]");
+        vocab->settings_start_id = vocab_lookup_optional(vocab, "[MODEL_SETTINGS]");
+        vocab->settings_end_id = vocab_lookup_optional(vocab, "[/MODEL_SETTINGS]");
         vocab->system_id = vocab->sys_start_id;
         vocab->user_id = vocab->inst_start_id;
         vocab->assistant_id = vocab->inst_end_id;
@@ -47606,6 +47612,8 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"[/INST]",                vocab->inst_end_id},
         {"[SYSTEM_PROMPT]",        vocab->sys_start_id},
         {"[/SYSTEM_PROMPT]",       vocab->sys_end_id},
+        {"[MODEL_SETTINGS]",       vocab->settings_start_id},
+        {"[/MODEL_SETTINGS]",      vocab->settings_end_id},
         {"[THINK]",                ds4_model_is_mistral5() ? vocab->think_start_id : -1},
         {"[/THINK]",               ds4_model_is_mistral5() ? vocab->think_end_id : -1},
         {"[TOOL_CALLS]",           ds4_model_is_mistral5() ? vocab->tool_call_start_id : -1},

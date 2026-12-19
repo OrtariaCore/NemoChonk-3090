@@ -75,7 +75,9 @@ How: full-Hessian GPTQ on every routed expert, two coordinate-descent passes on 
 | Long context (6–8K, multi-hop) | 5/5 | 5/5 |
 | **Total** | **60/60** | **59/60** |
 
-The one miss is a French formatting task where the local model loops until the token cap. Settings differ slightly: the API runs with minimal reasoning, while the local server reasons in-line, so we used a 16K token cap. Tasks, graders, raw answers and the comparison script are in [`eval/`](eval/) (`python3 eval/compare.py ref_openrouter nano_fix16k`).
+This table records the original run, before the server sent Tekken v15 reasoning settings. The local model repeated a phrase on the French acrostic task F06 until the 16K token limit. With the corrected template and the same client settings, F06 passed in 586 tokens and all ten retested controls still passed. The other 49 tasks have not been rerun.
+
+The original tasks, graders, raw answers and comparison script are in [`eval/`](eval/) (`python3 eval/compare.py ref_openrouter nano_fix16k`).
 
 ---
 
@@ -108,6 +110,25 @@ hf download OrtariaCore/NemoChonk-Nano-95B-Q3K-GPTQ-GGUF nano-q8d-q3k-opt.gguf -
 ```
 
 Then point any OpenAI-compatible client (Open WebUI, Continue, your agent…) at `http://127.0.0.1:8080/v1`.
+
+### Reasoning and long answers
+
+For a well-defined task, start with `"reasoning_effort": "low"` on `/v1/chat/completions`. The server defaults to `high` when you omit the effort. Use `max` for harder tasks. For compatibility, `none`, `minimal` and `"thinking": false` select `low`, and `medium` selects `high`.
+
+The server already uses [Mistral’s recommended sampling settings](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview#usage-guidelines). Clients that override the defaults can send these fields in the request.
+
+```json
+{
+  "reasoning_effort": "low",
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+}
+```
+
+`max_tokens` covers both reasoning and the final answer. For long HTML tasks we used 32,768 output tokens with a 36,864-token context. Check `finish_reason` and use the final `message.content`. A `length` result can leave only a draft in `reasoning_content`.
+
+On five single-page HTML prompts at temperature zero, sending the correct `low` setting raised the number of complete pages rendering in Chromium from 2/5 to 5/5. Total output fell from 148,386 to 88,325 tokens. With the sampling settings above, all five also rendered in one run with seed 191226, using 47,845 tokens. These are small-sample completion checks. Visual quality varies.
 
 ### 🤖 Lazy mode: let your agent do it
 
@@ -164,7 +185,7 @@ Other 24 GB Ampere/Ada cards should work; only the 3090 has been measured.
 - **It's a 3-bit quant.** KLD 0.036 is good for Q3, but it is not the full-precision model. If you have 80 GB of VRAM, run the original.
 - **Single user.** Tuned for one request at a time on one GPU; no batching.
 - **The 24 GiB RAM limit was enforced with a cgroup on a bigger machine**, not on a physical 32 GB PC. Close your browser tabs.
-- **Reasoning can't be fully switched off** in the local chat template yet; answers are longer than the API's minimal-reasoning mode.
+- **Reasoning can still consume the output budget.** The model supports low, high and max effort. Even low can take thousands of tokens.
 - Long-context speed depends on answer length: the first tokens after a huge prompt pay for expert loads.
 
 ---
