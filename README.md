@@ -79,6 +79,31 @@ This table records the original run, before the server sent Tekken v15 reasoning
 
 The original tasks, graders, raw answers and comparison script are in [`eval/`](eval/) (`python3 eval/compare.py ref_openrouter nano_fix16k`).
 
+### 🎨 Visual one-shot test vs the official API
+
+Five creative coding prompts ([`eval/visual/prompts.json`](eval/visual/prompts.json)), **one attempt each, identical settings on both sides**: `reasoning_effort=low`, temperature 1.0, top_p 1.0, min_p 0.005 (Mistral defaults), seed 191226, 32K output cap. Screenshots taken in Chromium.
+
+| Prompt | Official API | NemoChonk local (RTX 3090) | Better result |
+|---|---|---|:---:|
+| Three.js isometric bakery at night | failed 3× at 32K tokens; succeeded uncapped in 39,650 tok · 104 s | 11,455 tok · 102 s | **local** |
+| Animated solar system (canvas) | 8,597 tok · 27 s | 8,994 tok · 82 s | **local** |
+| Skeuomorphic OP-1 synth (HTML/CSS) | 26,442 tok · 78 s | 7,962 tok · 67 s | API |
+| Three.js voxel island | 13,612 tok · 48 s | 9,727 tok · 90 s | API |
+| Landing page | 11,675 tok · 27 s | 9,707 tok · 80 s | API |
+
+**API 3 · local 2.** The 3-bit build holds its own and often needs far fewer tokens. The API is 2–3× faster in wall-clock time. One seed per prompt and a subjective visual judgement: treat this as a sample, not a benchmark.
+
+<details>
+<summary><b>Side-by-side screenshots</b> (left: official API · right: NemoChonk local)</summary>
+
+![Bakery](assets/visual-comparison/bakery.png)
+![Solar system](assets/visual-comparison/solar.png)
+![Synth](assets/visual-comparison/synth.png)
+![Voxel island](assets/visual-comparison/voxel.png)
+![Landing page](assets/visual-comparison/landing.png)
+
+</details>
+
 ---
 
 ## 🧩 How it fits
