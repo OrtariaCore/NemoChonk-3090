@@ -220,7 +220,12 @@ def test_real_checkpoint_converter(tmp: str) -> None:
     vocab_entries = []
     for b in range(256):
         vocab_entries.append({"rank": b, "token_bytes": base64.b64encode(bytes([b])).decode("ascii")})
-    for r in range(256, cfg["vocab_size"] - num_special):
+    # Give the synthetic tokenizer competing number pieces. Byte-only
+    # vocabularies cannot distinguish Tekken's grouping from one digit per token.
+    pieces = ["12", "123", "234", "345", "456", "000", "₂3٤"]
+    for r, piece in enumerate(pieces, 256):
+        vocab_entries.append({"rank": r, "token_bytes": base64.b64encode(piece.encode()).decode("ascii")})
+    for r in range(256 + len(pieces), cfg["vocab_size"] - num_special):
         vocab_entries.append({"rank": r, "token_bytes": base64.b64encode(f"w{r}".encode("ascii")).decode("ascii")})
     with open(os.path.join(src_dir, "tekken.json"), "w", encoding="utf-8") as fp:
         json.dump({"config": {"default_num_special_tokens": num_special}, "special_tokens": specials, "vocab": vocab_entries}, fp)
@@ -304,6 +309,15 @@ def test_real_checkpoint_converter(tmp: str) -> None:
 
     out_gguf = os.path.join(tmp, "from_ckpt.gguf")
     run([sys.executable, CONVERTER, "--src", src_dir, "--out", out_gguf, "--quant", "f32"])
+
+    # Unicode numbers group from the right, restarting at punctuation.
+    numbers = run([DS4_BIN, "--cpu", "-m", out_gguf, "--dump-tokens", "--raw-prompt",
+                   "-p", "1234-12345.123456/000000/1₂3٤"])
+    actual = json.loads(numbers.stdout.splitlines()[0])
+    expected = [num_special + (ord(p) if len(p) == 1 else 256 + pieces.index(p))
+                for p in ("1", "234", "-", "12", "345", ".", "123", "456", "/",
+                          "000", "000", "/", "1", "₂3٤")]
+    assert actual == expected, (actual, expected)
 
     seq = [1, 70, 71, 72, 73, 74, 75]
     ref_logits = m5c.reference_forward(cfg, syn, seq)
