@@ -368,9 +368,9 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
             "coverage seen=%llu/%llu (%.2f%%) >=8:%llu (%.2f%%) >=32:%llu (%.2f%%) >=128:%llu (%.2f%%) min=%u max=%u\n",
             prompts_done, expected_prompts, tokens_done, stopped_early, el, el > 0 ? tokens_done / el : 0.0,
             (unsigned long long)seen, (unsigned long long)total_exp, 100.0 * seen / total_exp,
-            (unsigned long long)ge8, (unsigned long long)ge8 / total_exp,
-            (unsigned long long)ge32, (unsigned long long)ge32 / total_exp,
-            (unsigned long long)ge128, (unsigned long long)ge128 / total_exp, mn, mx);
+            (unsigned long long)ge8, 100.0 * ge8 / total_exp,
+            (unsigned long long)ge32, 100.0 * ge32 / total_exp,
+            (unsigned long long)ge128, 100.0 * ge128 / total_exp, mn, mx);
 
     /* Write meta.txt and counts */
     char mpath[4096];
