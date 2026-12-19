@@ -93,16 +93,13 @@ Five creative coding prompts ([`eval/visual/prompts.json`](eval/visual/prompts.j
 
 **API 3 · local 2.** The 3-bit build holds its own and often needs far fewer tokens. The API is 2–3× faster in wall-clock time. One seed per prompt and a subjective visual judgement: treat this as a sample, not a benchmark.
 
-<details>
-<summary><b>Side-by-side screenshots</b> (left: official API · right: NemoChonk local)</summary>
+**Side-by-side screenshots** (left: official API · right: NemoChonk local):
 
 ![Bakery](assets/visual-comparison/bakery.png)
 ![Solar system](assets/visual-comparison/solar.png)
 ![Synth](assets/visual-comparison/synth.png)
 ![Voxel island](assets/visual-comparison/voxel.png)
 ![Landing page](assets/visual-comparison/landing.png)
-
-</details>
 
 ---
 
