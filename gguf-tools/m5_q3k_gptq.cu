@@ -135,6 +135,27 @@ __global__ void k_gather_x(
     X_out[idx] = isfinite(v) ? v : 0.0f;
 }
 
+/* ---- Clamped Squared ReLU helpers (exact match to k_sqrelu_weighted & ds4 runtime) ---- */
+__device__ __forceinline__ float d_sqrelu(float z, float clamp_scale) {
+    if (!isfinite(z) || z <= 0.0f) return 0.0f;
+    float v = (clamp_scale > 0.0f) ? (clamp_scale * tanhf(z / clamp_scale)) : z;
+    float out = v * v;
+    return isfinite(out) ? out : 0.0f;
+}
+
+__device__ __forceinline__ float d_sqrelu_deriv(float z, float clamp_scale) {
+    if (!isfinite(z) || z <= 0.0f) return 0.0f;
+    float d;
+    if (clamp_scale > 0.0f) {
+        float t = tanhf(z / clamp_scale);
+        float u = clamp_scale * t;
+        d = 2.0f * u * (1.0f - t * t);
+    } else {
+        d = 2.0f * z;
+    }
+    return (isfinite(d) && d > 0.0f) ? d : 0.0f;
+}
+
 /* ---- Clamped Squared ReLU + router weight: H[t, j] = w_route[t] * max(0, clamp*tanh(Z/clamp))^2 ---- */
 __global__ void k_sqrelu_weighted(
         float * __restrict__ Z,
@@ -153,6 +174,121 @@ __global__ void k_sqrelu_weighted(
         float out = w * (v * v);
         Z[idx] = isfinite(out) ? out : 0.0f;
     }
+}
+
+/* ---- Column squared L2 norm of W_dn[LD, FE]: out_norm2[j] = sum_r W_dn[r, j]^2 ---- */
+__global__ void k_col_norm2(const float * __restrict__ W_dn, float * __restrict__ out_norm2, int LD, int FE) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= FE) return;
+    double acc = 0.0;
+    for (int r = 0; r < LD; r++) {
+        double v = (double)W_dn[(size_t)r * FE + j];
+        acc += v * v;
+    }
+    float res = (float)acc;
+    out_norm2[j] = isfinite(res) ? res : 0.0f;
+}
+
+/* ---- Per-token ReLU^2 Jacobian weight for H_up: w_eff[t] = w_route[t] * sqrt((1/FE) sum_j c_j * phi'(Z[t,j])^2) ---- */
+__global__ void k_token_relu2_jac_w(
+        const float * __restrict__ Z_fp,
+        const float * __restrict__ dn_col_norm2, /* NULL -> unweighted c_j = 1 */
+        const float * __restrict__ w_route,
+        float * __restrict__ out_w_eff,
+        int B, int FE, float clamp_scale) {
+    __shared__ double sh_sum[256];
+    const int t = blockIdx.x;
+    if (t >= B) return;
+    const int tid = threadIdx.x;
+    const float *Zr = Z_fp + (size_t)t * FE;
+    double loc = 0.0;
+    for (int j = tid; j < FE; j += blockDim.x) {
+        float g = d_sqrelu_deriv(Zr[j], clamp_scale);
+        if (g > 0.0f) {
+            double cj = dn_col_norm2 ? (double)dn_col_norm2[j] : 1.0;
+            loc += cj * (double)g * (double)g;
+        }
+    }
+    sh_sum[tid] = loc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float wr = w_route ? w_route[t] : 1.0f;
+        double mean_j = sh_sum[0] / (double)FE;
+        float we = (isfinite(wr) && mean_j > 0.0 && isfinite(mean_j)) ? (wr * sqrtf((float)mean_j)) : 0.0f;
+        out_w_eff[t] = isfinite(we) ? we : 0.0f;
+    }
+}
+
+/* ---- Transpose sanitized FP16 [M, LD] -> [LD, M] for L2-resident NL-CD reads ---- */
+__global__ void k_transpose_fp16(const uint16_t * __restrict__ src, uint16_t * __restrict__ dst, int M, int LD) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int tot = M * LD;
+    if (idx >= tot) return;
+    const int t = idx / LD;
+    const int c = idx % LD;
+    uint16_t bits = src[idx];
+    __half h = *reinterpret_cast<const __half *>(&bits);
+    float v = __half2float(h);
+    dst[(size_t)c * M + t] = isfinite(v) ? bits : (uint16_t)0;
+}
+
+/* ---- Mean squared value per row of FP16 [LD, M] -> diag_x2[LD] ---- */
+__global__ void k_row_mean_sq_fp16(const uint16_t * __restrict__ X_T, float * __restrict__ diag_x2, int LD, int M) {
+    __shared__ double sh_sum[256];
+    const int c = blockIdx.x;
+    if (c >= LD) return;
+    const int tid = threadIdx.x;
+    const uint16_t *row = X_T + (size_t)c * M;
+    double loc = 0.0;
+    for (int t = tid; t < M; t += blockDim.x) {
+        __half h = *reinterpret_cast<const __half *>(&row[t]);
+        double v = (double)__half2float(h);
+        if (isfinite(v)) loc += v * v;
+    }
+    sh_sum[tid] = loc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float m = (M > 0) ? (float)(sh_sum[0] / (double)M) : 0.0f;
+        diag_x2[c] = (isfinite(m) && m > 0.0f) ? m : 0.0f;
+    }
+}
+
+/* ---- Blend empirical Hessian with trace-matched layer prior ---- */
+__global__ void k_blend_hessian(float * __restrict__ H_emp, const float * __restrict__ H_prior,
+                                int K, float w_emp, float w_prior_scaled) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= K * K) return;
+    float ve = H_emp[idx];
+    float vp = H_prior[idx];
+    if (!isfinite(ve)) ve = 0.0f;
+    if (!isfinite(vp)) vp = 0.0f;
+    float out = w_emp * ve + w_prior_scaled * vp;
+    H_emp[idx] = isfinite(out) ? out : 0.0f;
+}
+
+/* ---- Shrink off-diagonals of a square matrix in-place (for regularized GPTAQ C_cross) ---- */
+__global__ void k_shrink_offdiag_inplace(float * __restrict__ M, int K, float scale_diag, float scale_off) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= K * K) return;
+    const int r = idx / K;
+    const int c = idx % K;
+    float v = M[idx];
+    if (!isfinite(v)) { M[idx] = 0.0f; return; }
+    M[idx] = v * ((r == c) ? scale_diag : scale_off);
+}
+
+/* ---- Add scalar ridge to diagonal of a square matrix in-place ---- */
+__global__ void k_add_diag_inplace(float * __restrict__ H, int K, float add_val) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < K) H[(size_t)i * K + i] += add_val;
 }
 
 /* ---- Count non-finite elements in a float array ---- */
@@ -817,6 +953,533 @@ __global__ void k_q3k_full_hessian_cd(
     }
 }
 
+/* ---- Kernel 3b: Fast Exact Per-Neuron Non-Linear Post-ReLU^2 CD for UP (Full-Hessian Regularized) ----
+ * 1 CUDA block per UP output neuron j in [0..FE-1], 256 threads per block.
+ * Each thread holds up to MAX_TPT calibration tokens in registers (M <= 256 * MAX_TPT) with cached
+ * (hq_cur, gm_cur) so the inner proposal loop executes in pure FP32 with ZERO tanhf() calls.
+ * Minimizes EXACT post-ReLU^2 loss + exact full-data N_train Hessian regularizer:
+ *   L_j(q) = (1/M) sum_t (w_t * phi(q . x_t) - w_t * phi(z_fp_{t,j}))^2
+ *          + nl_reg * row_phi_d2 * (w0_j - q)^T H_up (w0_j - q)
+ * Every accepted move is verified against the exact non-linear + full-Hessian objective -> strict
+ * monotonic descent, bit-exact deterministic tree reductions, and exact (d_all * s) * l parity.
+ */
+template <int MAX_TPT>
+__global__ void k_q3k_up_relu2_cd(
+        const uint16_t * __restrict__ X_T,      /* [LD, M] FP16 transposed */
+        const float    * __restrict__ w_nl,     /* [M] router weights */
+        const float    * __restrict__ Z_fp,     /* [M, FE] FP32 true pre-activations */
+        const float    * __restrict__ Z_q_init, /* [M, FE] FP32 initial quant pre-activations */
+        const float    * __restrict__ H_up,     /* [LD, LD] regularized full-data UP Hessian */
+        const float    * __restrict__ G_init,   /* [FE, LD] = (W_up - Q_up) @ H_up */
+        uint16_t       * __restrict__ hd_arr,   /* [FE, NB] */
+        int8_t         * __restrict__ s_arr,    /* [FE, NB, 16] */
+        int8_t         * __restrict__ l_arr,    /* [FE, LD] */
+        float          * __restrict__ Q_arr,    /* [FE, LD] */
+        int FE, int LD, int M, float clamp_scale,
+        int n_sweeps, int polish_scales, float nl_reg) {
+    extern __shared__ float sh_G[]; /* [LD] = (W0[j,:] - Q[j,:]) @ H_up */
+    __shared__ double sh_num[256];
+    __shared__ double sh_den[256];
+    __shared__ float  sh_reg_scale;
+    __shared__ float  sh_dj;
+    __shared__ float  sh_qold;
+    __shared__ float  sh_dq;
+    __shared__ float  sh_d_new;
+    __shared__ int    sh_lold;
+    __shared__ int    sh_lcand;
+    __shared__ int    sh_accept;
+    __shared__ float  sh_u[QK_K];
+    __shared__ int8_t sh_l16[16];
+
+    const int j = blockIdx.x;
+    if (j >= FE) return;
+    const int tid = threadIdx.x;
+    const int NB = LD / QK_K;
+    const double inv_M = (M > 0) ? (1.0 / (double)M) : 0.0;
+
+    /* Load full-Hessian gradient G_init[j, 0..LD-1] into shared memory */
+    const float *Gr = G_init + (size_t)j * LD;
+    for (int c = tid; c < LD; c += blockDim.x) {
+        float v = Gr[c];
+        sh_G[c] = isfinite(v) ? v : 0.0f;
+    }
+
+    float zq[MAX_TPT];
+    float hfp[MAX_TPT];
+    float gfp[MAX_TPT];
+    float wt[MAX_TPT];
+    float hq_cur[MAX_TPT];
+    float gm_cur[MAX_TPT];
+
+    float loc_g2 = 0.0f;
+    float loc_w2 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < MAX_TPT; k++) {
+        int t = tid + (k << 8);
+        if (t < M) {
+            float w = w_nl[t];
+            if (!isfinite(w)) w = 0.0f;
+            float z0 = Z_fp[(size_t)t * FE + j];
+            float z1 = Z_q_init[(size_t)t * FE + j];
+            if (!isfinite(z0)) z0 = 0.0f;
+            if (!isfinite(z1)) z1 = 0.0f;
+            float hf = w * d_sqrelu(z0, clamp_scale);
+            float gf = w * d_sqrelu_deriv(z0, clamp_scale);
+            float hq = w * d_sqrelu(z1, clamp_scale);
+            float gq = w * d_sqrelu_deriv(z1, clamp_scale);
+            wt[k]     = w;
+            zq[k]     = z1;
+            hfp[k]    = hf;
+            gfp[k]    = gf;
+            hq_cur[k] = hq;
+            gm_cur[k] = (gq > 0.0f && gf > 0.0f) ? (0.5f * (gq + gf)) : (gq > gf ? gq : gf);
+            loc_g2   += gf * gf;
+            loc_w2   += w * w;
+        } else {
+            wt[k] = 0.0f; zq[k] = 0.0f; hfp[k] = 0.0f; gfp[k] = 0.0f; hq_cur[k] = 0.0f; gm_cur[k] = 0.0f;
+        }
+    }
+    sh_num[tid] = (double)loc_g2;
+    sh_den[tid] = (double)loc_w2;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_num[tid] += sh_num[tid + s];
+            sh_den[tid] += sh_den[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double rpd2 = (sh_den[0] > 1e-18) ? (sh_num[0] / sh_den[0]) : 0.0;
+        double rs = (double)nl_reg * rpd2;
+        sh_reg_scale = (isfinite(rs) && rs > 0.0) ? (float)rs : 0.0f;
+    }
+    __syncthreads();
+    const double reg_scale = (double)sh_reg_scale;
+
+    uint16_t *hdr = hd_arr + (size_t)j * NB;
+    int8_t   *sr  = s_arr  + (size_t)j * NB * 16;
+    int8_t   *lr  = l_arr  + (size_t)j * LD;
+    float    *Qr  = Q_arr  + (size_t)j * LD;
+
+    for (int sweep = 0; sweep < n_sweeps; sweep++) {
+        const int rev = (sweep & 1);
+        for (int step = 0; step < LD; step++) {
+            const int c = rev ? (LD - 1 - step) : step;
+            if (tid == 0) {
+                const int b = c >> 8;
+                const int g = (c >> 4) & 15;
+                const float d_all = d_f16_bits_to_f32(hdr[b]);
+                sh_dj   = d_all * (float)sr[b * 16 + g];
+                sh_lold = (int)lr[c];
+                sh_qold = Qr[c];
+            }
+            __syncthreads();
+
+            const float dj = sh_dj;
+            if (isfinite(dj) && dj != 0.0f) {
+                float xc[MAX_TPT];
+                float lnum = 0.0f, lden = 0.0f;
+                const uint16_t *Xrow = X_T + (size_t)c * M;
+                #pragma unroll
+                for (int k = 0; k < MAX_TPT; k++) {
+                    int t = tid + (k << 8);
+                    if (t < M) {
+                        __half h = *reinterpret_cast<const __half *>(&Xrow[t]);
+                        float x = __half2float(h);
+                        xc[k] = x;
+                        float gm = gm_cur[k];
+                        if (gm > 0.0f) {
+                            float gx = gm * x;
+                            lnum += (hfp[k] - hq_cur[k]) * gx;
+                            lden += gx * gx;
+                        }
+                    } else {
+                        xc[k] = 0.0f;
+                    }
+                }
+                sh_num[tid] = (double)lnum;
+                sh_den[tid] = (double)lden;
+                __syncthreads();
+                for (int s = 128; s > 0; s >>= 1) {
+                    if (tid < s) {
+                        sh_num[tid] += sh_num[tid + s];
+                        sh_den[tid] += sh_den[tid + s];
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0) {
+                    const double hcc = (double)H_up[(size_t)c * LD + c];
+                    const double gc  = (double)sh_G[c];
+                    const double num_tot = sh_num[0] * inv_M + reg_scale * gc;
+                    const double den_tot = sh_den[0] * inv_M + reg_scale * hcc;
+                    int lc = sh_lold;
+                    if (den_tot > 1e-18 && isfinite(num_tot) && isfinite(den_tot)) {
+                        lc = d_clamped_nearest_int((sh_qold + (float)(num_tot / den_tot)) / dj, -4, 3);
+                    }
+                    sh_lcand = lc;
+                }
+                __syncthreads();
+
+                const int l_old = sh_lold;
+                const int l_cand0 = sh_lcand;
+                if (l_cand0 != l_old) {
+                    const int n_try = (abs(l_cand0 - l_old) > 1) ? 2 : 1;
+                    for (int tr = 0; tr < n_try; tr++) {
+                        const int l_try = (tr == 0) ? l_cand0 : (l_old + (l_cand0 > l_old ? 1 : -1));
+                        const float q_try = dj * (float)l_try;
+                        const float dq_try = q_try - sh_qold;
+                        float dL_loc = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < MAX_TPT; k++) {
+                            int t = tid + (k << 8);
+                            if (t < M) {
+                                float zn  = zq[k] + dq_try * xc[k];
+                                float h_n = wt[k] * d_sqrelu(zn, clamp_scale);
+                                float eo  = hq_cur[k] - hfp[k];
+                                float en  = h_n - hfp[k];
+                                dL_loc += (en * en - eo * eo);
+                            }
+                        }
+                        sh_num[tid] = (double)dL_loc;
+                        __syncthreads();
+                        for (int s = 128; s > 0; s >>= 1) {
+                            if (tid < s) sh_num[tid] += sh_num[tid + s];
+                            __syncthreads();
+                        }
+                        if (tid == 0) {
+                            const double hcc = (double)H_up[(size_t)c * LD + c];
+                            const double gc  = (double)sh_G[c];
+                            const double dqd = (double)dq_try;
+                            const double dL_reg = reg_scale * dqd * (-2.0 * gc + dqd * hcc);
+                            const double dL_tot = sh_num[0] * inv_M + dL_reg;
+                            if (isfinite(dL_tot) && dL_tot < -1e-12) {
+                                lr[c] = (int8_t)l_try;
+                                Qr[c] = q_try;
+                                sh_dq = dq_try;
+                                sh_accept = 1;
+                            } else {
+                                sh_accept = 0;
+                            }
+                        }
+                        __syncthreads();
+                        if (sh_accept) {
+                            const float dq_acc = sh_dq;
+                            #pragma unroll
+                            for (int k = 0; k < MAX_TPT; k++) {
+                                int t = tid + (k << 8);
+                                if (t < M) {
+                                    float zn = zq[k] + dq_acc * xc[k];
+                                    zq[k] = zn;
+                                    float w  = wt[k];
+                                    float hq = w * d_sqrelu(zn, clamp_scale);
+                                    float gq = w * d_sqrelu_deriv(zn, clamp_scale);
+                                    float g0 = gfp[k];
+                                    hq_cur[k] = hq;
+                                    gm_cur[k] = (gq > 0.0f && g0 > 0.0f) ? (0.5f * (gq + g0)) : (gq > g0 ? gq : g0);
+                                }
+                            }
+                            const float *Hrow = H_up + (size_t)c * LD;
+                            for (int col = tid; col < LD; col += blockDim.x) {
+                                sh_G[col] -= dq_acc * Hrow[col];
+                            }
+                            __syncthreads();
+                            break;
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        /* Optional sub-scale polishing under exact non-linear ReLU^2 + full-Hessian objective */
+        if (polish_scales >= 1) {
+            for (int b = 0; b < NB; b++) {
+                if (tid == 0) sh_d_new = d_f16_bits_to_f32(hdr[b]);
+                __syncthreads();
+                const float d_all = sh_d_new;
+                if (!isfinite(d_all) || d_all == 0.0f) { __syncthreads(); continue; }
+                for (int g = 0; g < 16; g++) {
+                    const int c0 = b * QK_K + g * 16;
+                    if (tid < 16) sh_l16[tid] = lr[c0 + tid];
+                    if (tid == 0) sh_lold = (int)sr[b * 16 + g];
+                    __syncthreads();
+
+                    float uk[MAX_TPT];
+                    #pragma unroll
+                    for (int k = 0; k < MAX_TPT; k++) uk[k] = 0.0f;
+                    for (int m = 0; m < 16; m++) {
+                        int lm = (int)sh_l16[m];
+                        if (lm == 0) continue;
+                        float flm = (float)lm;
+                        const uint16_t *Xrow = X_T + (size_t)(c0 + m) * M;
+                        #pragma unroll
+                        for (int k = 0; k < MAX_TPT; k++) {
+                            int t = tid + (k << 8);
+                            if (t < M) {
+                                __half h = *reinterpret_cast<const __half *>(&Xrow[t]);
+                                uk[k] += flm * __half2float(h);
+                            }
+                        }
+                    }
+                    float lnum = 0.0f, lden = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < MAX_TPT; k++) {
+                        int t = tid + (k << 8);
+                        if (t < M) {
+                            uk[k] *= d_all;
+                            float gm = gm_cur[k];
+                            if (gm > 0.0f) {
+                                float gu = gm * uk[k];
+                                lnum += (hfp[k] - hq_cur[k]) * gu;
+                                lden += gu * gu;
+                            }
+                        }
+                    }
+                    sh_num[tid] = (double)lnum;
+                    sh_den[tid] = (double)lden;
+                    __syncthreads();
+                    for (int s = 128; s > 0; s >>= 1) {
+                        if (tid < s) {
+                            sh_num[tid] += sh_num[tid + s];
+                            sh_den[tid] += sh_den[tid + s];
+                        }
+                        __syncthreads();
+                    }
+                    if (tid == 0) {
+                        double reg_num = 0.0, reg_den = 0.0;
+                        float v16[16];
+                        for (int m = 0; m < 16; m++) {
+                            v16[m] = d_all * (float)sh_l16[m];
+                            reg_num += (double)v16[m] * (double)sh_G[c0 + m];
+                        }
+                        for (int m = 0; m < 16; m++) {
+                            if (v16[m] == 0.0f) continue;
+                            const float *Hrow = H_up + (size_t)(c0 + m) * LD + c0;
+                            double hv = 0.0;
+                            for (int p = 0; p < 16; p++) hv += (double)Hrow[p] * (double)v16[p];
+                            reg_den += (double)v16[m] * hv;
+                        }
+                        double num_tot = sh_num[0] * inv_M + reg_scale * reg_num;
+                        double den_tot = sh_den[0] * inv_M + reg_scale * reg_den;
+                        int sc = sh_lold;
+                        if (den_tot > 1e-18 && isfinite(num_tot) && isfinite(den_tot)) {
+                            sc = d_clamped_nearest_int((float)sh_lold + (float)(num_tot / den_tot), -32, 31);
+                        }
+                        sh_lcand = sc;
+                        sh_num[1] = reg_num;
+                        sh_den[1] = reg_den;
+                    }
+                    __syncthreads();
+
+                    const int s_old = sh_lold;
+                    const int s_cand = sh_lcand;
+                    if (s_cand != s_old) {
+                        const float ds_f = (float)(s_cand - s_old);
+                        const double saved_rnum = sh_num[1];
+                        const double saved_rden = sh_den[1];
+                        __syncthreads();
+                        float dL_loc = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < MAX_TPT; k++) {
+                            int t = tid + (k << 8);
+                            if (t < M) {
+                                float zn  = zq[k] + ds_f * uk[k];
+                                float h_n = wt[k] * d_sqrelu(zn, clamp_scale);
+                                float eo  = hq_cur[k] - hfp[k];
+                                float en  = h_n - hfp[k];
+                                dL_loc += (en * en - eo * eo);
+                            }
+                        }
+                        sh_num[tid] = (double)dL_loc;
+                        __syncthreads();
+                        for (int s = 128; s > 0; s >>= 1) {
+                            if (tid < s) sh_num[tid] += sh_num[tid + s];
+                            __syncthreads();
+                        }
+                        if (tid == 0) {
+                            double dsd = (double)(s_cand - s_old);
+                            double dL_reg = reg_scale * dsd * (-2.0 * saved_rnum + dsd * saved_rden);
+                            double dL_tot = sh_num[0] * inv_M + dL_reg;
+                            if (isfinite(dL_tot) && dL_tot < -1e-12) {
+                                sr[b * 16 + g] = (int8_t)s_cand;
+                                float dj_new = d_all * (float)s_cand;
+                                for (int m = 0; m < 16; m++) Qr[c0 + m] = dj_new * (float)sh_l16[m];
+                                sh_accept = 1;
+                            } else {
+                                sh_accept = 0;
+                            }
+                        }
+                        __syncthreads();
+                        if (sh_accept) {
+                            #pragma unroll
+                            for (int k = 0; k < MAX_TPT; k++) {
+                                int t = tid + (k << 8);
+                                if (t < M) {
+                                    float zn = zq[k] + ds_f * uk[k];
+                                    zq[k] = zn;
+                                    float w  = wt[k];
+                                    float hq = w * d_sqrelu(zn, clamp_scale);
+                                    float gq = w * d_sqrelu_deriv(zn, clamp_scale);
+                                    float g0 = gfp[k];
+                                    hq_cur[k] = hq;
+                                    gm_cur[k] = (gq > 0.0f && g0 > 0.0f) ? (0.5f * (gq + g0)) : (gq > g0 ? gq : g0);
+                                }
+                            }
+                            for (int col = tid; col < LD; col += blockDim.x) {
+                                float acc = 0.0f;
+                                for (int m = 0; m < 16; m++) {
+                                    int lm = (int)sh_l16[m];
+                                    if (lm != 0) acc += (float)lm * H_up[(size_t)(c0 + m) * LD + col];
+                                }
+                                sh_G[col] -= (ds_f * d_all) * acc;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+
+        /* Optional super-scale polishing under exact non-linear ReLU^2 + full-Hessian objective */
+        if (polish_scales >= 2) {
+            for (int b = 0; b < NB; b++) {
+                const int c0 = b * QK_K;
+                if (tid == 0) sh_d_new = d_f16_bits_to_f32(hdr[b]);
+                sh_u[tid] = (float)sr[b * 16 + (tid >> 4)] * (float)lr[c0 + tid];
+                __syncthreads();
+                const float d_old = sh_d_new;
+                if (!isfinite(d_old) || d_old == 0.0f) { __syncthreads(); continue; }
+
+                float uk[MAX_TPT];
+                #pragma unroll
+                for (int k = 0; k < MAX_TPT; k++) uk[k] = 0.0f;
+                for (int m = 0; m < QK_K; m++) {
+                    float um = sh_u[m];
+                    if (um == 0.0f) continue;
+                    const uint16_t *Xrow = X_T + (size_t)(c0 + m) * M;
+                    #pragma unroll
+                    for (int k = 0; k < MAX_TPT; k++) {
+                        int t = tid + (k << 8);
+                        if (t < M) {
+                            __half h = *reinterpret_cast<const __half *>(&Xrow[t]);
+                            uk[k] += um * __half2float(h);
+                        }
+                    }
+                }
+                float lnum = 0.0f, lden = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < MAX_TPT; k++) {
+                    int t = tid + (k << 8);
+                    if (t < M) {
+                        float gm = gm_cur[k];
+                        if (gm > 0.0f) {
+                            float gu = gm * uk[k];
+                            lnum += (hfp[k] - hq_cur[k]) * gu;
+                            lden += gu * gu;
+                        }
+                    }
+                }
+                /* Full-Hessian reg term for u[0..255]: rnum = u^T G_b, rden = u^T H_bb u */
+                float ui = sh_u[tid];
+                double rnum_t = (double)ui * (double)sh_G[c0 + tid];
+                double rden_t = 0.0;
+                if (ui != 0.0f) {
+                    const float *Hrow = H_up + (size_t)(c0 + tid) * LD + c0;
+                    double hv = 0.0;
+                    for (int m = 0; m < QK_K; m++) hv += (double)Hrow[m] * (double)sh_u[m];
+                    rden_t = (double)ui * hv;
+                }
+                sh_num[tid] = (double)lnum * inv_M + reg_scale * rnum_t;
+                sh_den[tid] = (double)lden * inv_M + reg_scale * rden_t;
+                __syncthreads();
+                for (int s = 128; s > 0; s >>= 1) {
+                    if (tid < s) {
+                        sh_num[tid] += sh_num[tid + s];
+                        sh_den[tid] += sh_den[tid + s];
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0) {
+                    double num_tot = sh_num[0];
+                    double den_tot = sh_den[0];
+                    uint16_t hd_cand = hdr[b];
+                    if (den_tot > 1e-18 && isfinite(num_tot) && isfinite(den_tot)) {
+                        hd_cand = d_f32_to_f16_bits(d_old + (float)(num_tot / den_tot));
+                    }
+                    sh_lcand = (int)hd_cand;
+                    sh_lold  = (int)hdr[b];
+                }
+                __syncthreads();
+
+                if (sh_lcand != sh_lold) {
+                    const uint16_t hd_cand = (uint16_t)sh_lcand;
+                    const float d_cand = d_f16_bits_to_f32(hd_cand);
+                    const float dd = d_cand - d_old;
+                    float dL_loc = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < MAX_TPT; k++) {
+                        int t = tid + (k << 8);
+                        if (t < M) {
+                            float zn  = zq[k] + dd * uk[k];
+                            float h_n = wt[k] * d_sqrelu(zn, clamp_scale);
+                            float eo  = hq_cur[k] - hfp[k];
+                            float en  = h_n - hfp[k];
+                            dL_loc += (en * en - eo * eo);
+                        }
+                    }
+                    double ddd = (double)dd;
+                    sh_num[tid] = (double)dL_loc * inv_M + reg_scale * ddd * (-2.0 * rnum_t + ddd * rden_t);
+                    __syncthreads();
+                    for (int s = 128; s > 0; s >>= 1) {
+                        if (tid < s) sh_num[tid] += sh_num[tid + s];
+                        __syncthreads();
+                    }
+                    if (tid == 0) {
+                        if (isfinite(d_cand) && isfinite(sh_num[0]) && sh_num[0] < -1e-12) {
+                            hdr[b] = hd_cand;
+                            sh_d_new = d_cand;
+                            sh_accept = 1;
+                        } else {
+                            sh_accept = 0;
+                        }
+                    }
+                    __syncthreads();
+                    if (sh_accept) {
+                        const float d_new = sh_d_new;
+                        float dj_new = d_new * (float)sr[b * 16 + (tid >> 4)];
+                        Qr[c0 + tid] = dj_new * (float)lr[c0 + tid];
+                        #pragma unroll
+                        for (int k = 0; k < MAX_TPT; k++) {
+                            int t = tid + (k << 8);
+                            if (t < M) {
+                                float zn = zq[k] + dd * uk[k];
+                                zq[k] = zn;
+                                float w  = wt[k];
+                                float hq = w * d_sqrelu(zn, clamp_scale);
+                                float gq = w * d_sqrelu_deriv(zn, clamp_scale);
+                                float g0 = gfp[k];
+                                hq_cur[k] = hq;
+                                gm_cur[k] = (gq > 0.0f && g0 > 0.0f) ? (0.5f * (gq + g0)) : (gq > g0 ? gq : g0);
+                            }
+                        }
+                        for (int col = tid; col < LD; col += blockDim.x) {
+                            float acc = 0.0f;
+                            for (int m = 0; m < QK_K; m++) {
+                                float um = sh_u[m];
+                                if (um != 0.0f) acc += um * H_up[(size_t)(c0 + m) * LD + col];
+                            }
+                            sh_G[col] -= dd * acc;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+
 /* ---- Kernel 4: Pack (hd, scales[16], l[256]) into exact GGML block_q3_K (110 bytes) ---- */
 __device__ __forceinline__ void d_pack_scale(uint8_t *sc_out, int j, int l) {
     if (j < 8) sc_out[j] = (uint8_t)(l & 0xF);
@@ -924,7 +1587,31 @@ typedef struct {
     float    *d_Y_fp;      /* [max_chunk_tok, LD] for val */
     float    *d_Y_q;       /* [max_chunk_tok, LD] for val */
     double   *d_val_acc;   /* [2] num, den */
+
+    /* v2 buffers: ReLU^2-aware UP + layer-shared UP Hessian prior */
+    float    *d_H_layer_up;   /* [LD, LD] layer-shared latent Hessian */
+    double    layer_up_trace;
+    int       has_layer_prior;
+    float    *d_dn_col_norm2; /* [FE] */
+    float    *d_w_eff;        /* [max_chunk_tok] */
+    float    *d_diag_x2;      /* [LD] */
+    uint16_t *d_X_T;          /* [LD, max_chunk_tok] */
+    uint16_t *h_nl_lat;       /* host staging [max_chunk_tok, LD] */
+    float    *h_nl_w;         /* host staging [max_chunk_tok] */
 } m5_gptq_ctx;
+
+typedef struct {
+    int   up_relu2_jac_w;      /* 0=off, 1=ReLU2 Jacobian weighted H_up, 2=ReLU2+W_dn norm weighted H_up */
+    int   up_nl_sweeps;        /* 0=off, >0 = exact per-neuron non-linear ReLU2 CD sweeps on UP */
+    int   up_nl_max_tok;       /* max tokens for UP NL-CD (<= max_chunk_tok, e.g. 2048 or 4096) */
+    int   up_nl_polish_scales; /* 0=quants only, 1=+sub-scales, 2=+sub-scales+super-scales */
+    float up_nl_reg;           /* scale-matched L2 reg for UP NL-CD (e.g. 0.01) */
+    float layer_prior_tau;     /* Empirical-Bayes pseudo-count for layer-shared UP Hessian (0=off) */
+    int   gptaq_min_n;         /* minimum N_train for GPTAQ (legacy=2048, v2 e.g. 32) */
+    float gptaq_c_shrink;      /* off-diagonal shrinkage c for C_cross: beta=c*FE/(N+c*FE) (0=off) */
+    float gptaq_damp;          /* extra ridge for GPTAQ solve: damp * (FE / max(N,1)) * mean_d_dn (0=off) */
+    float gptaq_n0;            /* smooth alpha_eff = alpha * N / (N + n0) (0=off) */
+} m5_gptq_v2_cfg;
 
 static m5_gptq_ctx *g_ctx = NULL;
 
@@ -987,6 +1674,20 @@ extern "C" int m5_gptq_init(int LD, int FE, int max_chunk_tok) {
     CUDA_CHECK(cudaMalloc(&c->d_Y_q,      (size_t)max_chunk_tok * LD * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&c->d_val_acc,  2 * sizeof(double)));
 
+    CUDA_CHECK(cudaMalloc(&c->d_H_layer_up,   (size_t)LD * LD * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_dn_col_norm2, (size_t)FE * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_w_eff,        (size_t)max_chunk_tok * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_diag_x2,      (size_t)LD * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&c->d_X_T,          (size_t)LD * max_chunk_tok * sizeof(uint16_t)));
+    c->h_nl_lat = (uint16_t *)malloc((size_t)max_chunk_tok * LD * sizeof(uint16_t));
+    c->h_nl_w   = (float *)malloc((size_t)max_chunk_tok * sizeof(float));
+    if (!c->h_nl_lat || !c->h_nl_w) {
+        fprintf(stderr, "m5_gptq_init: host staging alloc failed\n");
+        return -1;
+    }
+    c->has_layer_prior = 0;
+    c->layer_up_trace = 0.0;
+
     g_ctx = c;
     return 0;
 }
@@ -1004,6 +1705,9 @@ extern "C" void m5_gptq_free(void) {
     cudaFree(c->d_X); cudaFree(c->d_X_raw);
     cudaFree(c->d_H_fp); cudaFree(c->d_H_q);
     cudaFree(c->d_Y_fp); cudaFree(c->d_Y_q); cudaFree(c->d_val_acc);
+    cudaFree(c->d_H_layer_up); cudaFree(c->d_dn_col_norm2); cudaFree(c->d_w_eff);
+    cudaFree(c->d_diag_x2); cudaFree(c->d_X_T);
+    free(c->h_nl_lat); free(c->h_nl_w);
     cusolverDnDestroy(c->cusolver);
     cublasDestroy(c->cublas);
     free(c);
@@ -1164,7 +1868,7 @@ pack_and_return:
  *   h_q3k_dn_out [LD*(FE/256)*110] (may be NULL)
  *   val_stats_out [6]: [up_num, up_den, dn_only_num, dn_only_den, e2e_num, e2e_den] (may be NULL)
  */
-extern "C" int m5_gptq_process_expert(
+extern "C" int m5_gptq_process_expert_v2(
         const uint8_t *up_packed, const uint8_t *up_scales,
         const uint8_t *dn_packed, const uint8_t *dn_scales,
         const uint16_t *lat_fp16, const float *w_route, int N_train,
@@ -1181,6 +1885,7 @@ extern "C" int m5_gptq_process_expert(
         float gptaq_alpha,
         float sqrelu_clamp,
         int min_samples,
+        const m5_gptq_v2_cfg *v2_in,
         uint8_t *h_q3k_up_out,
         uint8_t *h_q3k_dn_out,
         double *val_stats_out) {
@@ -1190,6 +1895,14 @@ extern "C" int m5_gptq_process_expert(
     const int FE = c->FE;
     const size_t nW = (size_t)FE * LD;
     const float one = 1.0f, zero = 0.0f;
+
+    m5_gptq_v2_cfg v2;
+    if (v2_in) {
+        v2 = *v2_in;
+    } else {
+        memset(&v2, 0, sizeof(v2));
+        v2.gptaq_min_n = FE / 2;
+    }
 
     /* 1. Dequantize native OCP MXFP4 UP [FE, LD] and DOWN [LD, FE] on GPU */
     CUDA_CHECK(cudaMemcpy(c->d_mx_packed, up_packed, nW / 2, cudaMemcpyHostToDevice));
@@ -1214,60 +1927,176 @@ extern "C" int m5_gptq_process_expert(
 
     /* Fallback if insufficient calibration samples */
     if (N_train < min_samples) {
-        /* Uniform diagonal importance = 1.0, optimal Q3_K */
+        if (v2.layer_prior_tau > 0.0f && c->has_layer_prior && mode >= 1 && c->layer_up_trace > 1e-20) {
+            /* Use full-rank layer-shared UP Hessian for UP instead of blind uniform diag=1 */
+            CUDA_CHECK(cudaMemcpy(c->d_H, c->d_H_layer_up, (size_t)LD * LD * sizeof(float), cudaMemcpyDeviceToDevice));
+            float damp_val_up = (float)(damp_up * (c->layer_up_trace / (double)LD));
+            if (damp_val_up < 1e-12f) damp_val_up = 1e-12f;
+            k_regularize_hessian<<<((size_t)LD * LD + 255) / 256, 256>>>(
+                c->d_H, c->d_diag, LD, 1.0f, 0.0f, damp_val_up);
+            int cur_cd = (mode >= 2) ? cd_sweeps : 0;
+            if (quantize_matrix_gpu(c, c->d_W_up, c->d_H, c->d_diag, c->d_Q_up, h_q3k_up_out,
+                                    FE, LD, 1, dynamic_subscale, use_schur_diag_w, cur_cd, polish_scales) != 0)
+                return -1;
+        } else {
+            float *h_ones = (float *)malloc((size_t)(FE > LD ? FE : LD) * sizeof(float));
+            if (!h_ones) return -1;
+            for (int i = 0; i < (FE > LD ? FE : LD); i++) h_ones[i] = 1.0f;
+            CUDA_CHECK(cudaMemcpy(c->d_diag, h_ones, (size_t)(FE > LD ? FE : LD) * sizeof(float), cudaMemcpyHostToDevice));
+            free(h_ones);
+            if (quantize_matrix_gpu(c, c->d_W_up, c->d_H, c->d_diag, c->d_Q_up, h_q3k_up_out, FE, LD, 0, 0, 0, 0, 0) != 0) return -1;
+        }
         float *h_ones = (float *)malloc((size_t)(FE > LD ? FE : LD) * sizeof(float));
+        if (!h_ones) return -1;
         for (int i = 0; i < (FE > LD ? FE : LD); i++) h_ones[i] = 1.0f;
         CUDA_CHECK(cudaMemcpy(c->d_diag, h_ones, (size_t)(FE > LD ? FE : LD) * sizeof(float), cudaMemcpyHostToDevice));
         free(h_ones);
-        if (quantize_matrix_gpu(c, c->d_W_up, c->d_H, c->d_diag, c->d_Q_up, h_q3k_up_out, FE, LD, 0, 0, 0, 0, 0) != 0) return -1;
         if (quantize_matrix_gpu(c, c->d_W_dn, c->d_H, c->d_diag, c->d_Q_dn, h_q3k_dn_out, LD, FE, 0, 0, 0, 0, 0) != 0) return -1;
-        return 0;
-    }
+    } else {
 
     /* 2. Accumulate H_up [LD, LD] = sum (X_up^T @ X_up) in chunks */
     CUDA_CHECK(cudaMemset(c->d_H, 0, (size_t)LD * LD * sizeof(float)));
     cublasSetMathMode(c->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
-    for (int off = 0; off < N_train; off += c->max_chunk_tok) {
-        int B = N_train - off;
-        if (B > c->max_chunk_tok) B = c->max_chunk_tok;
-        CUDA_CHECK(cudaMemcpy(c->d_lat_fp16, lat_fp16 + (size_t)off * LD, (size_t)B * LD * sizeof(uint16_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(c->d_w_route, w_route + off, (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
-        k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_route, c->d_X, B, LD, weight_up_by_router);
-        /* Row-major H[LD, LD] += X^T[LD, B] @ X[B, LD]  <=>  Col-major H += X_col[LD, B] @ X_col^T[B, LD] */
-        CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                                 LD, LD, B, &one, c->d_X, LD, c->d_X, LD, &one, c->d_H, LD));
+    if (v2.up_relu2_jac_w > 0) {
+        if (v2.up_relu2_jac_w >= 2) {
+            k_col_norm2<<<(FE + 255) / 256, 256>>>(c->d_W_dn, c->d_dn_col_norm2, LD, FE);
+        }
+        for (int off = 0; off < N_train; off += c->max_chunk_tok) {
+            int B = N_train - off;
+            if (B > c->max_chunk_tok) B = c->max_chunk_tok;
+            CUDA_CHECK(cudaMemcpy(c->d_lat_fp16, lat_fp16 + (size_t)off * LD, (size_t)B * LD * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(c->d_w_route, w_route + off, (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
+            k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_route, c->d_X_raw, B, LD, 0);
+            CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                     FE, B, LD, &one, c->d_W_up, LD, c->d_X_raw, LD, &zero, c->d_H_fp, FE));
+            k_token_relu2_jac_w<<<B, 256>>>(
+                c->d_H_fp, (v2.up_relu2_jac_w >= 2 ? c->d_dn_col_norm2 : NULL),
+                (weight_up_by_router ? c->d_w_route : NULL), c->d_w_eff, B, FE, sqrelu_clamp);
+            k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_eff, c->d_X, B, LD, 1);
+            CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                     LD, LD, B, &one, c->d_X, LD, c->d_X, LD, &one, c->d_H, LD));
+        }
+    } else {
+        for (int off = 0; off < N_train; off += c->max_chunk_tok) {
+            int B = N_train - off;
+            if (B > c->max_chunk_tok) B = c->max_chunk_tok;
+            CUDA_CHECK(cudaMemcpy(c->d_lat_fp16, lat_fp16 + (size_t)off * LD, (size_t)B * LD * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(c->d_w_route, w_route + off, (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
+            k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_route, c->d_X, B, LD, weight_up_by_router);
+            CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                     LD, LD, B, &one, c->d_X, LD, c->d_X, LD, &one, c->d_H, LD));
+        }
     }
 
     /* Compute mean(diag(H_up)) and regularize H_up */
     float h_diag_up[1024];
-    float *d_H_tmp = c->d_H;
-    /* Copy diagonal */
-    CUBLAS_CHECK(cublasScopy(c->cublas, LD, d_H_tmp, LD + 1, c->d_diag, 1));
+    CUBLAS_CHECK(cublasScopy(c->cublas, LD, c->d_H, LD + 1, c->d_diag, 1));
     CUDA_CHECK(cudaMemcpy(h_diag_up, c->d_diag, (size_t)LD * sizeof(float), cudaMemcpyDeviceToHost));
-    double mean_d_up = 0.0;
+    double sum_d_up = 0.0;
     for (int i = 0; i < LD; i++) {
         if (!isfinite(h_diag_up[i])) {
             fprintf(stderr, "m5_gptq_process_expert: non-finite H_up diag[%d]\n", i);
             return -1;
         }
-        mean_d_up += (h_diag_up[i] > 0.0f ? (double)h_diag_up[i] : 0.0);
+        sum_d_up += (h_diag_up[i] > 0.0f ? (double)h_diag_up[i] : 0.0);
     }
-    mean_d_up /= ((double)LD * (double)N_train);
+    /* Guard against all-dead Jacobian weights: fall back cleanly to standard w_route H_up */
+    if (v2.up_relu2_jac_w > 0 && sum_d_up <= 1e-20) {
+        CUDA_CHECK(cudaMemset(c->d_H, 0, (size_t)LD * LD * sizeof(float)));
+        for (int off = 0; off < N_train; off += c->max_chunk_tok) {
+            int B = N_train - off;
+            if (B > c->max_chunk_tok) B = c->max_chunk_tok;
+            CUDA_CHECK(cudaMemcpy(c->d_lat_fp16, lat_fp16 + (size_t)off * LD, (size_t)B * LD * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(c->d_w_route, w_route + off, (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
+            k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_route, c->d_X, B, LD, weight_up_by_router);
+            CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                     LD, LD, B, &one, c->d_X, LD, c->d_X, LD, &one, c->d_H, LD));
+        }
+        CUBLAS_CHECK(cublasScopy(c->cublas, LD, c->d_H, LD + 1, c->d_diag, 1));
+        CUDA_CHECK(cudaMemcpy(h_diag_up, c->d_diag, (size_t)LD * sizeof(float), cudaMemcpyDeviceToHost));
+        sum_d_up = 0.0;
+        for (int i = 0; i < LD; i++) sum_d_up += (h_diag_up[i] > 0.0f ? (double)h_diag_up[i] : 0.0);
+    }
+
+    double tr_emp = sum_d_up / (double)N_train;
+    double mean_d_up = tr_emp / (double)LD;
     float damp_val_up = (float)(damp_up * mean_d_up);
     if (damp_val_up < 1e-12f) damp_val_up = 1e-12f;
     float alpha_up = (shrink_c_up > 0.0f) ? (shrink_c_up * (float)LD / ((float)N_train + shrink_c_up * (float)LD)) : 0.0f;
 
+    /* Note: layer_prior_tau > 0 is used ONLY for N_train < min_samples (dead/near-dead experts).
+     * Blending H_layer_up into experts with N_train >= min_samples degrades held-out MSE (+56.6%
+     * on ultra-rare cohort) because each routed expert occupies a specialized latent subspace. */
     k_regularize_hessian<<<((size_t)LD * LD + 255) / 256, 256>>>(
         c->d_H, c->d_diag, LD, 1.0f / (float)N_train, alpha_up, damp_val_up);
 
-    /* 3. Quantize UP [FE, LD] */
+    /* 3. Quantize UP [FE, LD] (+ optional fast exact per-neuron non-linear ReLU^2 CD) */
     int use_gptq = (mode >= 1) ? 1 : 0;
     int cur_cd = (mode >= 2) ? cd_sweeps : 0;
-    if (quantize_matrix_gpu(c, c->d_W_up, c->d_H, c->d_diag, c->d_Q_up, h_q3k_up_out,
+    const int do_up_nl = (v2.up_nl_sweeps > 0 && mode >= 1);
+    if (quantize_matrix_gpu(c, c->d_W_up, c->d_H, c->d_diag, c->d_Q_up,
+                            do_up_nl ? NULL : h_q3k_up_out,
                             FE, LD, use_gptq, dynamic_subscale, use_schur_diag_w, cur_cd, polish_scales) != 0)
         return -1;
 
-    /* 4. Accumulate H_down [FE, FE] (and optional GPTAQ cross-term) in chunks */
+    if (do_up_nl) {
+        int max_nl = (v2.up_nl_max_tok > 0) ? v2.up_nl_max_tok : 2048;
+        if (max_nl > c->max_chunk_tok) max_nl = c->max_chunk_tok;
+        if (max_nl > 4096) max_nl = 4096;
+        int M = (N_train < max_nl) ? N_train : max_nl;
+        const uint16_t *src_lat = lat_fp16;
+        const float    *src_w   = w_route;
+        if (N_train > M) {
+            for (int i = 0; i < M; i++) {
+                int idx = (int)((int64_t)i * N_train / M);
+                memcpy(c->h_nl_lat + (size_t)i * LD, lat_fp16 + (size_t)idx * LD, (size_t)LD * sizeof(uint16_t));
+                c->h_nl_w[i] = w_route[idx];
+            }
+            src_lat = c->h_nl_lat;
+            src_w   = c->h_nl_w;
+        }
+        CUDA_CHECK(cudaMemcpy(c->d_lat_fp16, src_lat, (size_t)M * LD * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(c->d_w_route,  src_w,   (size_t)M * sizeof(float), cudaMemcpyHostToDevice));
+        k_transpose_fp16<<<((size_t)M * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_X_T, M, LD);
+        k_gather_x<<<((size_t)M * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_route, c->d_X_raw, M, LD, 0);
+
+        /* Compute full-Hessian gradient G_init[FE, LD] = (W_up - Q_up) @ H_up into c->d_G */
+        cublasSetMathMode(c->cublas, CUBLAS_DEFAULT_MATH);
+        CUDA_CHECK(cudaMemcpy(c->d_W_work, c->d_W_up, nW * sizeof(float), cudaMemcpyDeviceToDevice));
+        k_sub_inplace<<<(nW + 255) / 256, 256>>>(c->d_W_work, c->d_Q_up, (int)nW);
+        CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                 LD, FE, LD, &one, c->d_H, LD, c->d_W_work, LD, &zero, c->d_G, LD));
+
+        /* Exact FP32 pre-activations Z_fp and Z_q_init so incremental zq += dq * x matches exactly */
+        CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 FE, M, LD, &one, c->d_W_up, LD, c->d_X_raw, LD, &zero, c->d_H_fp, FE));
+        CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                 FE, M, LD, &one, c->d_Q_up, LD, c->d_X_raw, LD, &zero, c->d_H_q, FE));
+        size_t shmem = (size_t)LD * sizeof(float);
+        if (M <= 2048) {
+            k_q3k_up_relu2_cd<8><<<FE, 256, shmem>>>(
+                c->d_X_T, c->d_w_route, c->d_H_fp, c->d_H_q, c->d_H, c->d_G,
+                c->d_hd, c->d_s, c->d_l, c->d_Q_up, FE, LD, M, sqrelu_clamp,
+                v2.up_nl_sweeps, v2.up_nl_polish_scales, v2.up_nl_reg);
+        } else {
+            k_q3k_up_relu2_cd<16><<<FE, 256, shmem>>>(
+                c->d_X_T, c->d_w_route, c->d_H_fp, c->d_H_q, c->d_H, c->d_G,
+                c->d_hd, c->d_s, c->d_l, c->d_Q_up, FE, LD, M, sqrelu_clamp,
+                v2.up_nl_sweeps, v2.up_nl_polish_scales, v2.up_nl_reg);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        cublasSetMathMode(c->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
+
+        /* Pack UP strictly AFTER non-linear ReLU^2 CD updates d_hd/d_s/d_l! */
+        if (h_q3k_up_out) {
+            int tot_blk = FE * (LD / QK_K);
+            k_pack_q3k<<<(tot_blk + 255) / 256, 256>>>(c->d_hd, c->d_s, c->d_l, c->d_q3k, FE, LD);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpy(h_q3k_up_out, c->d_q3k, (size_t)tot_blk * Q3K_BLOCK_BYTES, cudaMemcpyDeviceToHost));
+        }
+    }
+
+    /* 4. Accumulate H_down [FE, FE] (and optional GPTAQ cross-term) on quantized UP activations */
     const int do_gptaq = (mode >= 3 && gptaq_alpha > 0.0f);
     CUDA_CHECK(cudaMemset(c->d_H, 0, (size_t)FE * FE * sizeof(float)));
     if (do_gptaq) CUDA_CHECK(cudaMemset(c->d_C_cross, 0, (size_t)FE * FE * sizeof(float)));
@@ -1280,25 +2109,19 @@ extern "C" int m5_gptq_process_expert(
         CUDA_CHECK(cudaMemcpy(c->d_w_route, w_route + off, (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
         k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, c->d_w_route, c->d_X_raw, B, LD, 0);
 
-        /* Z_q[B, FE] = X_raw[B, LD] @ Q_up^T[LD, FE]  (or W_up if mode==0)
-         * Col-major: Z^T[FE, B] = W[LD, FE]^T @ X^T[LD, B] => opT on W_col[LD, FE], opN on X_col[LD, B] */
         const float *W_for_h = (use_q_up_for_h_dn || do_gptaq) ? c->d_Q_up : c->d_W_up;
         CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                  FE, B, LD, &one, W_for_h, LD, c->d_X_raw, LD, &zero, c->d_H_q, FE));
         k_sqrelu_weighted<<<((size_t)B * FE + 255) / 256, 256>>>(c->d_H_q, c->d_w_route, B, FE, sqrelu_clamp);
 
-        /* H_down += H_q^T @ H_q */
         CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
                                  FE, FE, B, &one, c->d_H_q, FE, c->d_H_q, FE, &one, c->d_H, FE));
 
         if (do_gptaq) {
-            /* Compute H_fp from true W_up, then accumulate delta_H^T @ H_q where delta_H = H_fp - H_q */
             CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                      FE, B, LD, &one, c->d_W_up, LD, c->d_X_raw, LD, &zero, c->d_H_fp, FE));
             k_sqrelu_weighted<<<((size_t)B * FE + 255) / 256, 256>>>(c->d_H_fp, c->d_w_route, B, FE, sqrelu_clamp);
             k_sub_inplace<<<((size_t)B * FE + 255) / 256, 256>>>(c->d_H_fp, c->d_H_q, B * FE);
-            /* Row-major C_cross[FE, FE] += dH^T[FE, B] @ H_q[B, FE]
-             * Col-major C_cross^T[FE, FE] += H_q_col[FE, B] @ dH_col^T[B, FE] */
             CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
                                      FE, FE, B, &one, c->d_H_q, FE, c->d_H_fp, FE, &one, c->d_C_cross, FE));
         }
@@ -1306,6 +2129,7 @@ extern "C" int m5_gptq_process_expert(
 
     /* Regularize H_down */
     float *h_diag_dn = (float *)malloc((size_t)FE * sizeof(float));
+    if (!h_diag_dn) return -1;
     CUBLAS_CHECK(cublasScopy(c->cublas, FE, c->d_H, FE + 1, c->d_diag, 1));
     CUDA_CHECK(cudaMemcpy(h_diag_dn, c->d_diag, (size_t)FE * sizeof(float), cudaMemcpyDeviceToHost));
     double mean_d_dn = 0.0;
@@ -1326,18 +2150,33 @@ extern "C" int m5_gptq_process_expert(
     k_regularize_hessian<<<((size_t)FE * FE + 255) / 256, 256>>>(
         c->d_H, c->d_diag, FE, 1.0f / (float)N_train, alpha_dn, damp_val_dn);
 
-    /* Optional GPTAQ target adjustment:
-     * W_dn_target = W_dn + gptaq_alpha * (W_dn @ (C_cross / N)) @ H_reg^{-1}
-     * Computed cleanly into d_W_dn_adj (reuse d_G as W_dn_target before quantize_matrix_gpu!) */
+    /* Optional GPTAQ target adjustment (with C0-continuous rare-expert regularization below FE/2):
+     * For N_train >= FE/2 (2048): exact full-strength GPTAQ (zero perturbation to frequent experts).
+     * For min_n_gptaq <= N_train < FE/2: smooth deficit-scaled shrinkage + ridge + alpha ramp. */
     const float *d_W_dn_target = c->d_W_dn;
-    if (do_gptaq && N_train >= FE / 2) {
-        /* Compute B_rhs[LD, FE] = W_dn[LD, FE] @ (C_cross / N)[FE, FE] -> store in d_W_work */
-        float scale_c = gptaq_alpha / (float)N_train;
-        /* Col-major: B^T[FE, LD] = C_cross^T[FE, FE] @ W_dn^T[FE, LD] */
+    const int min_n_gptaq = (v2.gptaq_min_n > 0) ? v2.gptaq_min_n : (FE / 2);
+    if (do_gptaq && N_train >= min_n_gptaq) {
+        const float n_thr = (float)(FE / 2);
+        const float deficit = (N_train < FE / 2) ? (1.0f - (float)N_train / n_thr) : 0.0f;
+        float alpha_eff = (v2.gptaq_n0 > 0.0f && deficit > 0.0f)
+            ? (gptaq_alpha * (float)N_train / ((float)N_train + v2.gptaq_n0 * deficit))
+            : gptaq_alpha;
+        if (v2.gptaq_c_shrink > 0.0f && deficit > 0.0f) {
+            float beta_c = v2.gptaq_c_shrink * deficit;
+            if (beta_c > 1.0f) beta_c = 1.0f;
+            k_shrink_offdiag_inplace<<<((size_t)FE * FE + 255) / 256, 256>>>(
+                c->d_C_cross, FE, 1.0f, 1.0f - beta_c);
+        }
+        float scale_c = alpha_eff / (float)N_train;
         CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                                  FE, LD, FE, &scale_c, c->d_C_cross, FE, c->d_W_dn, FE, &zero, c->d_W_work, FE));
-        /* Solve H_reg @ X^T = B^T using Cholesky of H_reg (in d_Hinv) */
         CUDA_CHECK(cudaMemcpy(c->d_Hinv, c->d_H, (size_t)FE * FE * sizeof(float), cudaMemcpyDeviceToDevice));
+        if (v2.gptaq_damp > 0.0f && deficit > 0.0f && mean_d_dn > 0.0) {
+            float extra_damp = (float)(v2.gptaq_damp * ((double)(FE / 2) / (double)N_train - 1.0) * mean_d_dn);
+            if (extra_damp > 0.0f && isfinite(extra_damp)) {
+                k_add_diag_inplace<<<(FE + 255) / 256, 256>>>(c->d_Hinv, FE, extra_damp);
+            }
+        }
         cublasSetMathMode(c->cublas, CUBLAS_DEFAULT_MATH);
         CUSOLVER_CHECK(cusolverDnSpotrf(c->cusolver, CUBLAS_FILL_MODE_LOWER, FE, c->d_Hinv, FE,
                                         c->d_sol_work, c->sol_lwork, c->d_dev_info));
@@ -1346,15 +2185,16 @@ extern "C" int m5_gptq_process_expert(
         if (h_info == 0) {
             CUSOLVER_CHECK(cusolverDnSpotrs(c->cusolver, CUBLAS_FILL_MODE_LOWER, FE, LD,
                                             c->d_Hinv, FE, c->d_W_work, FE, c->d_dev_info));
-            /* W_dn_target = W_dn + d_W_work -> store in d_W_dn (save original only if val needed!) */
-            /* Actually save adjusted target in d_Q_dn? No, quantize_matrix_gpu writes to d_Q_dn.
-             * Wait: if val_stats_out != NULL, we need original d_W_dn for validation!
-             * So we only overwrite d_W_dn if val_stats_out == NULL, else copy to host or use d_W_work?
-             * Wait: quantize_matrix_gpu uses d_W_work internally! So let's keep d_W_dn_target in d_H_fp (size max_chunk_tok*FE >= LD*FE)! */
-            const float alpha_add = 1.0f;
-            CUDA_CHECK(cudaMemcpy(c->d_W_dn_adj, c->d_W_dn, nW * sizeof(float), cudaMemcpyDeviceToDevice));
-            CUBLAS_CHECK(cublasSaxpy(c->cublas, (int)nW, &alpha_add, c->d_W_work, 1, c->d_W_dn_adj, 1));
-            d_W_dn_target = c->d_W_dn_adj;
+            int h_nf_adj = 0;
+            CUDA_CHECK(cudaMemset(c->d_dev_info, 0, sizeof(int)));
+            k_count_nonfinite<<<(nW + 255) / 256, 256>>>(c->d_W_work, c->d_dev_info, (int)nW);
+            CUDA_CHECK(cudaMemcpy(&h_nf_adj, c->d_dev_info, sizeof(int), cudaMemcpyDeviceToHost));
+            if (h_nf_adj == 0) {
+                const float alpha_add = 1.0f;
+                CUDA_CHECK(cudaMemcpy(c->d_W_dn_adj, c->d_W_dn, nW * sizeof(float), cudaMemcpyDeviceToDevice));
+                CUBLAS_CHECK(cublasSaxpy(c->cublas, (int)nW, &alpha_add, c->d_W_work, 1, c->d_W_dn_adj, 1));
+                d_W_dn_target = c->d_W_dn_adj;
+            }
         }
         cublasSetMathMode(c->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
     }
@@ -1363,6 +2203,7 @@ extern "C" int m5_gptq_process_expert(
     if (quantize_matrix_gpu(c, d_W_dn_target, c->d_H, c->d_diag, c->d_Q_dn, h_q3k_dn_out,
                             LD, FE, use_gptq, dynamic_subscale, use_schur_diag_w, cur_cd, polish_scales) != 0)
         return -1;
+    }
 
     /* 6. Optional Held-Out Validation on unseen tokens! */
     if (val_stats_out && val_lat_fp16 && N_val > 0) {
@@ -1408,6 +2249,35 @@ extern "C" int m5_gptq_process_expert(
         for (int i = 0; i < 6; i++) val_stats_out[i] = acc[i];
     }
     return 0;
+}
+
+extern "C" int m5_gptq_process_expert(
+        const uint8_t *up_packed, const uint8_t *up_scales,
+        const uint8_t *dn_packed, const uint8_t *dn_scales,
+        const uint16_t *lat_fp16, const float *w_route, int N_train,
+        const uint16_t *val_lat_fp16, const float *val_w_route, int N_val,
+        int mode,
+        float damp_up, float damp_dn,
+        float shrink_c_up, float shrink_c_dn,
+        int weight_up_by_router,
+        int use_q_up_for_h_dn,
+        int dynamic_subscale,
+        int use_schur_diag_w,
+        int cd_sweeps,
+        int polish_scales,
+        float gptaq_alpha,
+        float sqrelu_clamp,
+        int min_samples,
+        uint8_t *h_q3k_up_out,
+        uint8_t *h_q3k_dn_out,
+        double *val_stats_out) {
+    return m5_gptq_process_expert_v2(
+        up_packed, up_scales, dn_packed, dn_scales,
+        lat_fp16, w_route, N_train, val_lat_fp16, val_w_route, N_val,
+        mode, damp_up, damp_dn, shrink_c_up, shrink_c_dn,
+        weight_up_by_router, use_q_up_for_h_dn, dynamic_subscale, use_schur_diag_w,
+        cd_sweeps, polish_scales, gptaq_alpha, sqrelu_clamp, min_samples,
+        NULL, h_q3k_up_out, h_q3k_dn_out, val_stats_out);
 }
 
 /* ============================================================================
@@ -1522,7 +2392,94 @@ extern "C" int m5_acts_expert_count(void *ptr, int e) {
     return a->exp_off[e + 1] - a->exp_off[e];
 }
 
-extern "C" int m5_gptq_process_layer_expert(
+extern "C" void m5_gptq_clear_layer_prior(void) {
+    if (!g_ctx) return;
+    g_ctx->has_layer_prior = 0;
+    g_ctx->layer_up_trace = 0.0;
+}
+
+/* Compute layer-shared latent Hessian H_layer_up = (1/M) sum x_t x_t^T once per layer.
+ * When val_frac > 0, strictly excludes EVERY token belonging to ANY expert's held-out tail
+ * so zero held-out validation tokens can leak into the layer prior. */
+extern "C" int m5_gptq_set_layer_prior(void *acts_ptr, int max_layer_tok, float val_frac) {
+    m5_gptq_ctx *c = g_ctx;
+    m5_layer_acts *a = (m5_layer_acts *)acts_ptr;
+    if (!c || !a || a->n_tokens <= 0 || a->LD != c->LD) return -1;
+
+    const int LD = c->LD;
+    const size_t stride = (size_t)a->LD + 2u * (size_t)a->K;
+    const float one = 1.0f;
+
+    uint8_t *is_val = NULL;
+    int *elig = NULL;
+    int n_elig = a->n_tokens;
+    if (val_frac > 0.0f) {
+        is_val = (uint8_t *)calloc((size_t)a->n_tokens, 1);
+        if (!is_val) return -1;
+        for (int e = 0; e < a->NE; e++) {
+            int start = a->exp_off[e];
+            int n_tot = a->exp_off[e + 1] - start;
+            int n_val_raw = (n_tot >= 20) ? (int)(n_tot * val_frac) : 0;
+            int n_train_raw = n_tot - n_val_raw;
+            for (int i = n_train_raw; i < n_tot; i++) {
+                int tok = a->exp_tok[start + i];
+                if (tok >= 0 && tok < a->n_tokens) is_val[tok] = 1;
+            }
+        }
+        elig = (int *)malloc((size_t)a->n_tokens * sizeof(int));
+        if (!elig) { free(is_val); return -1; }
+        n_elig = 0;
+        for (int t = 0; t < a->n_tokens; t++) {
+            if (!is_val[t]) elig[n_elig++] = t;
+        }
+        free(is_val);
+        if (n_elig <= 0) {
+            free(elig);
+            c->has_layer_prior = 0;
+            c->layer_up_trace = 0.0;
+            return 0;
+        }
+    }
+
+    int M = (max_layer_tok > 0 && max_layer_tok < n_elig) ? max_layer_tok : n_elig;
+    CUDA_CHECK(cudaMemset(c->d_H_layer_up, 0, (size_t)LD * LD * sizeof(float)));
+    cublasSetMathMode(c->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
+
+    for (int off = 0; off < M; off += c->max_chunk_tok) {
+        int B = M - off;
+        if (B > c->max_chunk_tok) B = c->max_chunk_tok;
+        for (int i = 0; i < B; i++) {
+            int pos = (int)((int64_t)(off + i) * n_elig / M);
+            int tok = elig ? elig[pos] : pos;
+            memcpy(c->h_nl_lat + (size_t)i * LD, a->raw + (size_t)tok * stride, (size_t)LD * sizeof(uint16_t));
+        }
+        CUDA_CHECK(cudaMemcpy(c->d_lat_fp16, c->h_nl_lat, (size_t)B * LD * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        k_gather_x<<<((size_t)B * LD + 255) / 256, 256>>>(c->d_lat_fp16, NULL, c->d_X_raw, B, LD, 0);
+        CUBLAS_CHECK(cublasSgemm(c->cublas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                 LD, LD, B, &one, c->d_X_raw, LD, c->d_X_raw, LD, &one, c->d_H_layer_up, LD));
+    }
+    if (elig) free(elig);
+
+    float inv_M = 1.0f / (float)M;
+    CUBLAS_CHECK(cublasSscal(c->cublas, LD * LD, &inv_M, c->d_H_layer_up, 1));
+    float h_diag[1024];
+    CUBLAS_CHECK(cublasScopy(c->cublas, LD, c->d_H_layer_up, LD + 1, c->d_diag, 1));
+    CUDA_CHECK(cudaMemcpy(h_diag, c->d_diag, (size_t)LD * sizeof(float), cudaMemcpyDeviceToHost));
+    double tr = 0.0;
+    for (int i = 0; i < LD; i++) {
+        if (!isfinite(h_diag[i])) {
+            c->has_layer_prior = 0;
+            c->layer_up_trace = 0.0;
+            return -1;
+        }
+        if (h_diag[i] > 0.0f) tr += (double)h_diag[i];
+    }
+    c->layer_up_trace = tr;
+    c->has_layer_prior = (tr > 1e-20) ? 1 : 0;
+    return 0;
+}
+
+extern "C" int m5_gptq_process_layer_expert_v2(
         void *acts_ptr, int e,
         const uint8_t *up_packed, const uint8_t *up_scales,
         const uint8_t *dn_packed, const uint8_t *dn_scales,
@@ -1539,6 +2496,7 @@ extern "C" int m5_gptq_process_layer_expert(
         float gptaq_alpha,
         float sqrelu_clamp,
         int min_samples,
+        const m5_gptq_v2_cfg *v2_in,
         uint8_t *h_q3k_up_out,
         uint8_t *h_q3k_dn_out,
         double *val_stats_out) {
@@ -1579,14 +2537,42 @@ extern "C" int m5_gptq_process_layer_expert(
         }
     }
 
-    return m5_gptq_process_expert(
+    return m5_gptq_process_expert_v2(
         up_packed, up_scales, dn_packed, dn_scales,
         a->gather_lat, a->gather_w, n_train,
         val_lat, val_w, n_val,
         mode, damp_up, damp_dn, shrink_c_up, shrink_c_dn,
         weight_up_by_router, use_q_up_for_h_dn, dynamic_subscale, use_schur_diag_w,
         cd_sweeps, polish_scales, gptaq_alpha, sqrelu_clamp, min_samples,
-        h_q3k_up_out, h_q3k_dn_out, val_stats_out);
+        v2_in, h_q3k_up_out, h_q3k_dn_out, val_stats_out);
+}
+
+extern "C" int m5_gptq_process_layer_expert(
+        void *acts_ptr, int e,
+        const uint8_t *up_packed, const uint8_t *up_scales,
+        const uint8_t *dn_packed, const uint8_t *dn_scales,
+        float val_frac,
+        int mode,
+        float damp_up, float damp_dn,
+        float shrink_c_up, float shrink_c_dn,
+        int weight_up_by_router,
+        int use_q_up_for_h_dn,
+        int dynamic_subscale,
+        int use_schur_diag_w,
+        int cd_sweeps,
+        int polish_scales,
+        float gptaq_alpha,
+        float sqrelu_clamp,
+        int min_samples,
+        uint8_t *h_q3k_up_out,
+        uint8_t *h_q3k_dn_out,
+        double *val_stats_out) {
+    return m5_gptq_process_layer_expert_v2(
+        acts_ptr, e, up_packed, up_scales, dn_packed, dn_scales, val_frac,
+        mode, damp_up, damp_dn, shrink_c_up, shrink_c_dn,
+        weight_up_by_router, use_q_up_for_h_dn, dynamic_subscale, use_schur_diag_w,
+        cd_sweeps, polish_scales, gptaq_alpha, sqrelu_clamp, min_samples,
+        NULL, h_q3k_up_out, h_q3k_dn_out, val_stats_out);
 }
 
 /* Copy last quantized GPU float matrices d_Q_up [FE, LD] and d_Q_dn [LD, FE] for exact CPU/GPU parity check */

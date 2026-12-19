@@ -11,12 +11,28 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import struct
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import mistral5_convert as m5
+
+
+class GptqV2Cfg(ctypes.Structure):
+    _fields_ = [
+        ("up_relu2_jac_w",      ctypes.c_int),
+        ("up_nl_sweeps",        ctypes.c_int),
+        ("up_nl_max_tok",       ctypes.c_int),
+        ("up_nl_polish_scales", ctypes.c_int),
+        ("up_nl_reg",           ctypes.c_float),
+        ("layer_prior_tau",     ctypes.c_float),
+        ("gptaq_min_n",         ctypes.c_int),
+        ("gptaq_c_shrink",      ctypes.c_float),
+        ("gptaq_damp",          ctypes.c_float),
+        ("gptaq_n0",            ctypes.c_float),
+    ]
 
 
 class GptqLib:
@@ -37,6 +53,11 @@ class GptqLib:
         lib.m5_acts_expert_count.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.m5_acts_expert_count.restype = ctypes.c_int
 
+        lib.m5_gptq_set_layer_prior.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float]
+        lib.m5_gptq_set_layer_prior.restype = ctypes.c_int
+        lib.m5_gptq_clear_layer_prior.argtypes = []
+        lib.m5_gptq_clear_layer_prior.restype = None
+
         lib.m5_gptq_process_layer_expert.argtypes = [
             ctypes.c_void_p, ctypes.c_int,
             ctypes.c_char_p, ctypes.c_char_p,
@@ -52,6 +73,22 @@ class GptqLib:
         ]
         lib.m5_gptq_process_layer_expert.restype = ctypes.c_int
 
+        lib.m5_gptq_process_layer_expert_v2.argtypes = [
+            ctypes.c_void_p, ctypes.c_int,
+            ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_float,
+            ctypes.c_int,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_int,
+            ctypes.POINTER(GptqV2Cfg),
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.m5_gptq_process_layer_expert_v2.restype = ctypes.c_int
+
         lib.m5_gptq_quantize_uniform_mxfp4.argtypes = [
             ctypes.c_char_p, ctypes.c_char_p,
             ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
@@ -64,6 +101,56 @@ class GptqLib:
         lib.m5_gptq_get_last_Q.restype = ctypes.c_int
 
         self.lib = lib
+
+
+def read_gguf_tensor_offsets(path: str) -> tuple[dict[str, tuple[tuple[int, ...], int, int]], int]:
+    """Parse a GGUF v3 header and return ({name: (shape, qtype, abs_offset)}, file_size)."""
+    fsz = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if f.read(4) != b"GGUF":
+            m5.fail(f"Not a GGUF file: {path}")
+        ver, nt, nkv = struct.unpack("<IQQ", f.read(20))
+        if ver != 3:
+            m5.fail(f"Unsupported GGUF version {ver} in {path}")
+        sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+        def rstr() -> bytes:
+            (n,) = struct.unpack("<Q", f.read(8))
+            return f.read(n)
+
+        def read_val(t: int):
+            if t == 8:
+                return rstr()
+            if t == 9:
+                at, n = struct.unpack("<IQ", f.read(12))
+                for _ in range(n):
+                    read_val(at)
+                return None
+            if t == 4:
+                return struct.unpack("<I", f.read(4))[0]
+            f.read(sizes[t])
+            return None
+
+        alignment = 32
+        for _ in range(nkv):
+            k = rstr().decode("utf-8", errors="replace")
+            (t,) = struct.unpack("<I", f.read(4))
+            val = read_val(t)
+            if k == "general.alignment" and isinstance(val, int) and val > 0:
+                alignment = val
+
+        raw_tens = []
+        for _ in range(nt):
+            name = rstr().decode("utf-8")
+            (nd,) = struct.unpack("<I", f.read(4))
+            shape = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+            qt, rel_off = struct.unpack("<IQ", f.read(12))
+            raw_tens.append((name, shape, qt, rel_off))
+
+        data_start = ((f.tell() + alignment - 1) // alignment) * alignment
+
+    tens = {name: (shape, qt, data_start + rel_off) for name, shape, qt, rel_off in raw_tens}
+    return tens, fsz
 
 
 def parse_acts_meta(acts_dir: str) -> tuple[dict, dict[int, int]]:
@@ -255,24 +342,46 @@ def verify_q3k_bit_parity(
         assert len(valid) >= 2, f"Not enough active experts in slot {slot}"
         test_exps = [valid[len(valid) // 4], valid[-1]]
 
+        # Set leak-free layer prior for v2 parity cases
+        assert gptq.lib.m5_gptq_set_layer_prior(acts, 65536, 0.2) == 0
+
+        v2_test_cfg = GptqV2Cfg(
+            up_relu2_jac_w=2,
+            up_nl_sweeps=2,
+            up_nl_max_tok=2048,
+            up_nl_polish_scales=2,
+            up_nl_reg=0.01,
+            layer_prior_tau=256.0,
+            gptaq_min_n=32,
+            gptaq_c_shrink=0.50,
+            gptaq_damp=0.05,
+            gptaq_n0=256.0,
+        )
+
         for e in test_exps:
             up_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight")
             up_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight_scale")
             dn_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight")
             dn_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight_scale")
 
-            for mode, cd_sw, pol in ((1, 0, 0), (2, 2, 1)):
+            test_modes = (
+                (1, 0, 0, 0.0, None),
+                (2, 2, 1, 0.0, None),
+                (3, 2, 0, 0.65, ctypes.byref(v2_test_cfg)),
+            )
+            for mode, cd_sw, pol, ga, v2_ptr in test_modes:
                 up_q3k = bytearray(exp_bytes_up)
                 dn_q3k = bytearray(exp_bytes_dn)
                 stats1 = (ctypes.c_double * 6)()
-                rc = gptq.lib.m5_gptq_process_layer_expert(
+                rc = gptq.lib.m5_gptq_process_layer_expert_v2(
                     acts, e, up_p, up_s, dn_p, dn_s, 0.2,
-                    mode, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, cd_sw, pol, 0.0, cfg["sqrelu_clamp"], 8,
+                    mode, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, cd_sw, pol, ga, cfg["sqrelu_clamp"], 8,
+                    v2_ptr,
                     ctypes.cast((ctypes.c_char * len(up_q3k)).from_buffer(up_q3k), ctypes.c_void_p),
                     ctypes.cast((ctypes.c_char * len(dn_q3k)).from_buffer(dn_q3k), ctypes.c_void_p),
                     stats1,
                 )
-                assert rc == 0, f"m5_gptq_process_layer_expert failed rc={rc}"
+                assert rc == 0, f"m5_gptq_process_layer_expert_v2 failed rc={rc}"
 
                 # Fetch exact GPU float matrices d_Q_up and d_Q_dn
                 assert gptq.lib.m5_gptq_get_last_Q(gpu_q_up, gpu_q_dn) == 0
@@ -325,9 +434,10 @@ def verify_q3k_bit_parity(
                 up_q3k_2 = bytearray(exp_bytes_up)
                 dn_q3k_2 = bytearray(exp_bytes_dn)
                 stats2 = (ctypes.c_double * 6)()
-                rc2 = gptq.lib.m5_gptq_process_layer_expert(
+                rc2 = gptq.lib.m5_gptq_process_layer_expert_v2(
                     acts, e, up_p, up_s, dn_p, dn_s, 0.2,
-                    mode, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, cd_sw, pol, 0.0, cfg["sqrelu_clamp"], 8,
+                    mode, 0.01, 0.01, 0.25, 0.25, 1, 1, 1, 1, cd_sw, pol, ga, cfg["sqrelu_clamp"], 8,
+                    v2_ptr,
                     ctypes.cast((ctypes.c_char * len(up_q3k_2)).from_buffer(up_q3k_2), ctypes.c_void_p),
                     ctypes.cast((ctypes.c_char * len(dn_q3k_2)).from_buffer(dn_q3k_2), ctypes.c_void_p),
                     stats2,
@@ -336,6 +446,7 @@ def verify_q3k_bit_parity(
                 if up_q3k != up_q3k_2 or dn_q3k != dn_q3k_2:
                     m5.fail(f"NON-DETERMINISM detected blk.{il} exp.{e} mode={mode}!")
                 checked_cases += 1
+        gptq.lib.m5_gptq_clear_layer_prior()
         gptq.lib.m5_acts_free(acts)
 
     print(
@@ -442,6 +553,356 @@ def run_tune(args) -> None:
         gptq.lib.m5_acts_free(acts)
     gptq.lib.m5_gptq_free()
     store.close()
+
+
+def _make_v2_cfg_from_args(args) -> GptqV2Cfg:
+    return GptqV2Cfg(
+        up_relu2_jac_w=args.up_relu2_jac_w,
+        up_nl_sweeps=args.up_nl_sweeps,
+        up_nl_max_tok=args.up_nl_max_tok,
+        up_nl_polish_scales=args.up_nl_polish_scales,
+        up_nl_reg=args.up_nl_reg,
+        layer_prior_tau=args.layer_prior_tau,
+        gptaq_min_n=args.gptaq_min_n,
+        gptaq_c_shrink=args.gptaq_c_shrink,
+        gptaq_damp=args.gptaq_damp,
+        gptaq_n0=args.gptaq_n0,
+    )
+
+
+def run_tune_v2(args) -> None:
+    """Comprehensive v2 held-out validation sweep on the EXACT same 80/20 split,
+    slots=[0, 13, 27], 24 stratified experts/layer as tune_350k.log, keeping the
+    exact nano-q8d-q3k-opt.gguf config as v1_control and reporting Rare (<2048)
+    and Frequent (>=2048) E2E MSE separately, plus an ultra-rare cohort."""
+    cfg = m5.parse_checkpoint_config(args.src)
+    blocks = m5.parse_hybrid_pattern(cfg["hybrid_layer_pattern"])
+    store = m5.SafetensorsStore(args.src)
+    gptq = GptqLib()
+    LD, FE, NE, TOPK = cfg["expert_latent_dim"], cfg["expert_hidden_dim"], cfg["n_experts"], cfg["top_k"]
+    assert gptq.lib.m5_gptq_init(LD, FE, 4096) == 0
+
+    meta, blk_to_slot = validate_acts_dir(
+        args.acts_dir, blocks, cfg, args.min_total_tokens, args.min_coverage,
+        allow_incomplete=args.allow_incomplete_acts,
+    )
+    slot_to_blk = {v: k for k, v in blk_to_slot.items()}
+    blk_to_lid = {b["blk"]: b["layer_id"] for b in blocks}
+
+    verify_q3k_bit_parity(gptq, store, args.acts_dir, blocks, cfg, blk_to_slot)
+
+    test_slots = [0, 13, 27]
+    loaded = []
+    ultra_loaded = []
+    n_rare_main = 0
+    n_freq_main = 0
+    for slot in test_slots:
+        il = slot_to_blk[slot]
+        lid = blk_to_lid[il]
+        lp = f"layers.{lid}"
+        acts = gptq.lib.m5_acts_load(os.path.join(args.acts_dir, f"layer_{slot:02d}.bin").encode(), LD, TOPK, NE, 32768)
+        assert acts
+        counts = sorted((gptq.lib.m5_acts_expert_count(acts, e), e) for e in range(NE))
+        valid = [(cnt, e) for cnt, e in counts if cnt >= 50]
+        step = max(1, len(valid) // args.tune_experts)
+        sel = [valid[min(len(valid) - 1, i * step)] for i in range(args.tune_experts)]
+        exps = []
+        for cnt, e in sel:
+            n_tr = cnt - int(cnt * 0.2)
+            if n_tr < 2048:
+                n_rare_main += 1
+            else:
+                n_freq_main += 1
+            up_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight")
+            up_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight_scale")
+            dn_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight")
+            dn_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight_scale")
+            exps.append((e, n_tr, up_p, up_s, dn_p, dn_s))
+        loaded.append((slot, il, acts, exps))
+
+        # Ultra-rare cohort: 20 <= count < 256 (so N_train in [16, 204], N_val in [4, 51])
+        ur_valid = [(cnt, e) for cnt, e in counts if 20 <= cnt < 256]
+        ur_sel = ur_valid[:12]
+        ur_exps = []
+        for cnt, e in ur_sel:
+            n_tr = cnt - int(cnt * 0.2)
+            up_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight")
+            up_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight_scale")
+            dn_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight")
+            dn_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight_scale")
+            ur_exps.append((e, n_tr, up_p, up_s, dn_p, dn_s))
+        ultra_loaded.append((slot, il, acts, ur_exps))
+
+    # Each row: (name, mode, dup, ddn, shup, shdn, cd, pol, ga, v2_dict)
+    def mk(
+        name, ga=0.65, shup=0.10, shdn=0.50, cd=2, pol=0, dup=0.01, ddn=0.01,
+        jac=0, nl=0, nl_tok=2048, nl_pol=0, nl_reg=0.01,
+        tau=0.0, min_n=2048, csh=0.0, gdamp=0.0, n0=0.0,
+    ):
+        v2 = GptqV2Cfg(
+            up_relu2_jac_w=jac, up_nl_sweeps=nl, up_nl_max_tok=nl_tok,
+            up_nl_polish_scales=nl_pol, up_nl_reg=nl_reg,
+            layer_prior_tau=tau, gptaq_min_n=min_n,
+            gptaq_c_shrink=csh, gptaq_damp=gdamp, gptaq_n0=n0,
+        )
+        return (name, 3, dup, ddn, shup, shdn, cd, pol, ga, v2)
+
+    configs = [
+        # Exact witness = nano-q8d-q3k-opt.gguf (KLD = 0.03619)
+        mk("v1_control"),
+        # Axis 1: Rare-expert C0-continuous GPTAQ alone (N_train < 2048, zero change for N>=2048)
+        mk("rare_gptaq_c0",      min_n=32, csh=0.00, gdamp=0.02, n0=128.0),
+        mk("rare_gptaq_c50",     min_n=32, csh=0.50, gdamp=0.02, n0=128.0),
+        mk("rare_gptaq_c75",     min_n=32, csh=0.75, gdamp=0.05, n0=256.0),
+        mk("rare_gptaq_c50_a70", min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.70),
+        # Axis 2: Fast full-Hessian-regularized exact ReLU^2 NL-CD on UP (sweep nl_reg & M)
+        mk("nl2_2k_hr010",       nl=2, nl_tok=2048, nl_pol=0, nl_reg=0.10),
+        mk("nl2_2k_hr025",       nl=2, nl_tok=2048, nl_pol=0, nl_reg=0.25),
+        mk("nl2_2k_hr050",       nl=2, nl_tok=2048, nl_pol=0, nl_reg=0.50),
+        mk("nl2_2k_hr100",       nl=2, nl_tok=2048, nl_pol=0, nl_reg=1.00),
+        mk("nl2_2k_hr200",       nl=2, nl_tok=2048, nl_pol=0, nl_reg=2.00),
+        mk("nl2_4k_hr025",       nl=2, nl_tok=4096, nl_pol=0, nl_reg=0.25),
+        mk("nl2_4k_hr050",       nl=2, nl_tok=4096, nl_pol=0, nl_reg=0.50),
+        mk("nl2_4k_hr100",       nl=2, nl_tok=4096, nl_pol=0, nl_reg=1.00),
+        mk("nl2_4k_hr050_p1",    nl=2, nl_tok=4096, nl_pol=1, nl_reg=0.50),
+        mk("nl2_4k_hr050_p2",    nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.50),
+        mk("nl3_4k_hr050_p2",    nl=3, nl_tok=4096, nl_pol=2, nl_reg=0.50),
+        mk("nl2_2k_hr050_p2",    nl=2, nl_tok=2048, nl_pol=2, nl_reg=0.50),
+        # Axis 3: Combined ReLU^2-aware UP (full-H reg) + joint smooth DOWN GPTAQ + dead-expert layer prior
+        mk("v2_2k_hr050_p1",     nl=2, nl_tok=2048, nl_pol=1, nl_reg=0.50, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.65),
+        mk("v2_4k_hr025_p2",     nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.25, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.65),
+        mk("v2_4k_hr050_p2",     nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.50, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.65),
+        mk("v2_4k_hr100_p2",     nl=2, nl_tok=4096, nl_pol=2, nl_reg=1.00, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.65),
+        mk("v2_4k_hr050_a70",    nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.50, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.70),
+        mk("v2_4k_hr050_a75",    nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.50, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.75),
+        mk("v2_4k_hr050_a80",    nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.50, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.80),
+        mk("v2_4k_hr050_c0_a75", nl=2, nl_tok=4096, nl_pol=2, nl_reg=0.50, tau=1.0, min_n=32, csh=0.00, gdamp=0.02, n0=128.0, ga=0.75),
+        mk("v2_4k_nl3_hr050",    nl=3, nl_tok=4096, nl_pol=2, nl_reg=0.50, tau=1.0, min_n=32, csh=0.50, gdamp=0.02, n0=128.0, ga=0.75),
+    ]
+
+    n_total_exps = sum(len(x[3]) for x in loaded)
+    print(
+        f"\n=== Held-Out Validation Sweep v2 (80/20 split, slots={test_slots}, "
+        f"{n_total_exps} experts: {n_rare_main} rare N_tr<2048 + {n_freq_main} freq N_tr>=2048) ===",
+        flush=True,
+    )
+    print(
+        f"{'Config':<20} {'UP_relMSE':>10} {'DN_relMSE':>10} {'E2E_relMSE':>11} "
+        f"{'Delta%':>8} {'Rare_E2E':>10} {'Freq_E2E':>10} {'Time_s':>7} {'Est_min':>8}",
+        flush=True,
+    )
+
+    stats = (ctypes.c_double * 6)()
+    ctrl_e2e = None
+    for name, mode, dup, ddn, shup, shdn, cd, pol, ga, v2 in configs:
+        tot = [0.0] * 6
+        rare = [0.0, 0.0]
+        freq = [0.0, 0.0]
+        t0 = time.time()
+        for slot, il, acts, exps in loaded:
+            if v2.layer_prior_tau > 0.0:
+                assert gptq.lib.m5_gptq_set_layer_prior(acts, 65536, 0.2) == 0
+            else:
+                gptq.lib.m5_gptq_clear_layer_prior()
+            for e, n_tr, up_p, up_s, dn_p, dn_s in exps:
+                rc = gptq.lib.m5_gptq_process_layer_expert_v2(
+                    acts, e, up_p, up_s, dn_p, dn_s, 0.2,
+                    mode, dup, ddn, shup, shdn, 1, 1, 1, 1, cd, pol, ga,
+                    cfg["sqrelu_clamp"], 8, ctypes.byref(v2), None, None, stats,
+                )
+                assert rc == 0, f"failed on {name} slot={slot} e={e}"
+                for i in range(6):
+                    tot[i] += stats[i]
+                if n_tr < 2048:
+                    rare[0] += stats[4]
+                    rare[1] += stats[5]
+                else:
+                    freq[0] += stats[4]
+                    freq[1] += stats[5]
+        dt = time.time() - t0
+        up_m = tot[0] / max(tot[1], 1e-12)
+        dn_m = tot[2] / max(tot[3], 1e-12)
+        e2_m = tot[4] / max(tot[5], 1e-12)
+        r_m  = rare[0] / max(rare[1], 1e-12)
+        f_m  = freq[0] / max(freq[1], 1e-12)
+        if ctrl_e2e is None:
+            ctrl_e2e = e2_m
+        delta_pct = 100.0 * (e2_m - ctrl_e2e) / ctrl_e2e
+        est_min = dt * (14336.0 / n_total_exps) / 60.0
+        print(
+            f"{name:<20} {up_m:>10.6f} {dn_m:>10.6f} {e2_m:>11.6f} "
+            f"{delta_pct:>+7.2f}% {r_m:>10.6f} {f_m:>10.6f} {dt:>7.2f} {est_min:>7.1f}m",
+            flush=True,
+        )
+
+    # Dedicated ultra-rare cohort (20 <= count < 256)
+    ur_total = sum(len(x[3]) for x in ultra_loaded)
+    if ur_total > 0:
+        print(f"\n=== Ultra-Rare Cohort Validation (20 <= count < 256, {ur_total} experts across slots={test_slots}) ===", flush=True)
+        print(f"{'Config':<20} {'UP_relMSE':>10} {'DN_relMSE':>10} {'E2E_relMSE':>11} {'Delta%':>8}", flush=True)
+        ur_names = {"v1_control", "rare_gptaq_c0", "rare_gptaq_c50", "rare_gptaq_c75", "nl2_4k_hr050_p2", "v2_2k_hr050_p1", "v2_4k_hr050_p2", "v2_4k_hr050_a75", "v2_4k_nl3_hr050"}
+        ur_ctrl = None
+        for name, mode, dup, ddn, shup, shdn, cd, pol, ga, v2 in configs:
+            if name not in ur_names:
+                continue
+            tot = [0.0] * 6
+            for slot, il, acts, exps in ultra_loaded:
+                if v2.layer_prior_tau > 0.0:
+                    assert gptq.lib.m5_gptq_set_layer_prior(acts, 65536, 0.2) == 0
+                else:
+                    gptq.lib.m5_gptq_clear_layer_prior()
+                for e, n_tr, up_p, up_s, dn_p, dn_s in exps:
+                    rc = gptq.lib.m5_gptq_process_layer_expert_v2(
+                        acts, e, up_p, up_s, dn_p, dn_s, 0.2,
+                        mode, dup, ddn, shup, shdn, 1, 1, 1, 1, cd, pol, ga,
+                        cfg["sqrelu_clamp"], 8, ctypes.byref(v2), None, None, stats,
+                    )
+                    assert rc == 0
+                    for i in range(6):
+                        tot[i] += stats[i]
+            up_m = tot[0] / max(tot[1], 1e-12)
+            dn_m = tot[2] / max(tot[3], 1e-12)
+            e2_m = tot[4] / max(tot[5], 1e-12)
+            if ur_ctrl is None:
+                ur_ctrl = e2_m
+            dp = 100.0 * (e2_m - ur_ctrl) / ur_ctrl
+            print(f"{name:<20} {up_m:>10.6f} {dn_m:>10.6f} {e2_m:>11.6f} {dp:>+7.2f}%", flush=True)
+
+    for _, _, acts, _ in loaded:
+        gptq.lib.m5_acts_free(acts)
+    gptq.lib.m5_gptq_free()
+    store.close()
+
+
+def run_patch_gguf(args) -> None:
+    """In-place patch routed MoE expert tensors for slots [slot_min..slot_max] inside an
+    existing byte-compatible Q3_K GGUF (used by staged sequential calibration).
+    Preserves exact GGUF size, header, dense weights, and tensor offsets bit-for-bit."""
+    t_start = time.time()
+    cfg = m5.parse_checkpoint_config(args.src)
+    blocks = m5.parse_hybrid_pattern(cfg["hybrid_layer_pattern"])
+    store = m5.SafetensorsStore(args.src)
+    gptq = GptqLib()
+
+    LD, FE, NE, TOPK = cfg["expert_latent_dim"], cfg["expert_hidden_dim"], cfg["n_experts"], cfg["top_k"]
+    assert gptq.lib.m5_gptq_init(LD, FE, 4096) == 0
+
+    meta, blk_to_slot = parse_acts_meta(args.acts_dir)
+    slot_to_blk = {v: k for k, v in blk_to_slot.items()}
+    blk_to_lid = {b["blk"]: b["layer_id"] for b in blocks}
+
+    slot_min = args.slot_min
+    slot_max = args.slot_max
+    if slot_min < 0 or slot_max < slot_min or slot_max >= len(blk_to_slot):
+        m5.fail(f"Invalid slot range [{slot_min}, {slot_max}] for {len(blk_to_slot)} MoE layers")
+
+    # Verify required activation files exist and have exact expected token size
+    tokens = meta.get("tokens", 0)
+    if tokens <= 0:
+        m5.fail(f"Invalid tokens={tokens} in {args.acts_dir}/meta.txt")
+    if not args.allow_incomplete_acts and meta.get("stopped_early", 0) != 0:
+        m5.fail(f"Calibration stopped early in {args.acts_dir}/meta.txt")
+    if not args.allow_incomplete_acts and tokens < args.min_total_tokens:
+        m5.fail(f"Insufficient tokens={tokens} < {args.min_total_tokens}")
+    rec_bytes = (LD + 2 * TOPK) * 2
+    exp_fbytes = tokens * rec_bytes
+    for slot in range(slot_min, slot_max + 1):
+        fpath = os.path.join(args.acts_dir, f"layer_{slot:02d}.bin")
+        if not os.path.isfile(fpath) or os.path.getsize(fpath) != exp_fbytes:
+            m5.fail(f"Missing or wrong-sized activation file for slot {slot}: {fpath}")
+
+    tens, fsz = read_gguf_tensor_offsets(args.patch_gguf)
+    exp_bytes_up = FE * (LD // 256) * 110
+    exp_bytes_dn = LD * (FE // 256) * 110
+    tot_up_bytes = NE * exp_bytes_up
+    tot_dn_bytes = NE * exp_bytes_dn
+
+    # Pre-validate ALL target offsets and shapes before modifying a single byte!
+    targets = []
+    for slot in range(slot_min, slot_max + 1):
+        il = slot_to_blk[slot]
+        up_name = f"blk.{il}.ffn_up_exps.weight"
+        dn_name = f"blk.{il}.ffn_down_exps.weight"
+        for gname, exp_shape, exp_bytes in (
+            (up_name, (LD, FE, NE), tot_up_bytes),
+            (dn_name, (FE, LD, NE), tot_dn_bytes),
+        ):
+            if gname not in tens:
+                m5.fail(f"Missing tensor {gname} in {args.patch_gguf}")
+            sh, qt, abs_off = tens[gname]
+            if sh != exp_shape or qt != m5.QTYPE_Q3_K or abs_off + exp_bytes > fsz:
+                m5.fail(f"Incompatible tensor {gname} in {args.patch_gguf}: shape={sh} qt={qt} off={abs_off}")
+        targets.append((slot, il, blk_to_lid[il], tens[up_name][2], tens[dn_name][2]))
+
+    v2 = _make_v2_cfg_from_args(args)
+    print(
+        f"Patching GGUF {args.patch_gguf} slots=[{slot_min}..{slot_max}] (size={fsz} B) "
+        f"with v2(jac={v2.up_relu2_jac_w}, nl={v2.up_nl_sweeps}x{v2.up_nl_max_tok}, "
+        f"nl_pol={v2.up_nl_polish_scales}, reg={v2.up_nl_reg}, tau={v2.layer_prior_tau}, "
+        f"gptaq_min={v2.gptaq_min_n}, csh={v2.gptaq_c_shrink}, gdamp={v2.gptaq_damp}, n0={v2.gptaq_n0})",
+        flush=True,
+    )
+
+    try:
+        with open(args.patch_gguf, "r+b") as fp:
+            for slot, il, lid, up_off, dn_off in targets:
+                t0 = time.time()
+                lp = f"layers.{lid}"
+                act_path = os.path.join(args.acts_dir, f"layer_{slot:02d}.bin").encode()
+                acts = gptq.lib.m5_acts_load(act_path, LD, TOPK, NE, args.max_tok_per_exp)
+                assert acts, f"failed to load {act_path}"
+                if v2.layer_prior_tau > 0.0:
+                    assert gptq.lib.m5_gptq_set_layer_prior(acts, 65536, 0.0) == 0
+                else:
+                    gptq.lib.m5_gptq_clear_layer_prior()
+
+                up_all = bytearray(tot_up_bytes)
+                dn_all = bytearray(tot_dn_bytes)
+                up_buf = (ctypes.c_char * len(up_all)).from_buffer(up_all)
+                dn_buf = (ctypes.c_char * len(dn_all)).from_buffer(dn_all)
+                up_base = ctypes.addressof(up_buf)
+                dn_base = ctypes.addressof(dn_buf)
+
+                n_rare = 0
+                for e in range(NE):
+                    if gptq.lib.m5_acts_expert_count(acts, e) < args.min_samples:
+                        n_rare += 1
+                    up_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight")
+                    up_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w1.weight_scale")
+                    dn_p, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight")
+                    dn_s, _, _ = store.read_raw(f"{lp}.experts.{e}.w2.weight_scale")
+                    rc = gptq.lib.m5_gptq_process_layer_expert_v2(
+                        acts, e, up_p, up_s, dn_p, dn_s, 0.0,
+                        args.mode, args.damp_up, args.damp_dn, args.shrink_up, args.shrink_dn,
+                        args.weight_up, args.qup_hdn, args.dyn_subscale, args.schur_w,
+                        args.cd_sweeps, args.polish, args.gptaq_alpha, cfg["sqrelu_clamp"], args.min_samples,
+                        ctypes.byref(v2),
+                        ctypes.c_void_p(up_base + e * exp_bytes_up),
+                        ctypes.c_void_p(dn_base + e * exp_bytes_dn),
+                        None,
+                    )
+                    if rc != 0:
+                        m5.fail(f"GPU quantize failed at slot={slot} blk.{il} expert {e} rc={rc}")
+
+                gptq.lib.m5_acts_free(acts)
+                del up_buf, dn_buf
+                fp.seek(up_off)
+                fp.write(up_all)
+                fp.seek(dn_off)
+                fp.write(dn_all)
+                fp.flush()
+                os.fsync(fp.fileno())
+                del up_all, dn_all
+                print(
+                    f"  [slot {slot:2d}] patched blk.{il:2d} UP+DOWN (rare<{args.min_samples}={n_rare}/{NE}, {time.time()-t0:.1f}s)",
+                    flush=True,
+                )
+    finally:
+        gptq.lib.m5_gptq_free()
+        store.close()
+
+    assert os.path.getsize(args.patch_gguf) == fsz, "GGUF file size changed unexpectedly!"
+    print(f"Patched slots [{slot_min}..{slot_max}] in {args.patch_gguf} in {time.time()-t_start:.1f}s (size unchanged={fsz} B)", flush=True)
 
 
 def run_convert(args) -> None:
@@ -618,6 +1079,7 @@ def run_convert(args) -> None:
     exp_bytes_up = FE * (LD // 256) * 110
     exp_bytes_dn = LD * (FE // 256) * 110
     n_tot_layers = len(deferred_layers)
+    v2 = _make_v2_cfg_from_args(args)
 
     for l_idx, (il, lp, up_gname, dn_gname) in enumerate(deferred_layers):
         def _write_up(fp, _il=il, _lp=lp, _up=up_gname, _dn=dn_gname, _lidx=l_idx) -> int:
@@ -636,6 +1098,10 @@ def run_convert(args) -> None:
                 act_path = os.path.join(args.acts_dir, f"layer_{slot:02d}.bin").encode()
                 acts = gptq.lib.m5_acts_load(act_path, LD, TOPK, NE, args.max_tok_per_exp)
                 assert acts, f"failed to load {act_path}"
+                if v2.layer_prior_tau > 0.0:
+                    assert gptq.lib.m5_gptq_set_layer_prior(acts, 65536, 0.0) == 0
+                else:
+                    gptq.lib.m5_gptq_clear_layer_prior()
                 n_unif = 0
                 for e in range(NE):
                     if gptq.lib.m5_acts_expert_count(acts, e) < args.min_samples:
@@ -644,11 +1110,12 @@ def run_convert(args) -> None:
                     up_s, _, _ = store.read_raw(f"{_lp}.experts.{e}.w1.weight_scale")
                     dn_p, _, _ = store.read_raw(f"{_lp}.experts.{e}.w2.weight")
                     dn_s, _, _ = store.read_raw(f"{_lp}.experts.{e}.w2.weight_scale")
-                    rc = gptq.lib.m5_gptq_process_layer_expert(
+                    rc = gptq.lib.m5_gptq_process_layer_expert_v2(
                         acts, e, up_p, up_s, dn_p, dn_s, 0.0,
                         args.mode, args.damp_up, args.damp_dn, args.shrink_up, args.shrink_dn,
                         args.weight_up, args.qup_hdn, args.dyn_subscale, args.schur_w,
                         args.cd_sweeps, args.polish, args.gptaq_alpha, cfg["sqrelu_clamp"], args.min_samples,
+                        ctypes.byref(v2),
                         ctypes.c_void_p(up_base + e * exp_bytes_up),
                         ctypes.c_void_p(dn_base + e * exp_bytes_dn),
                         None,
@@ -658,7 +1125,7 @@ def run_convert(args) -> None:
                 gptq.lib.m5_acts_free(acts)
                 dt = time.time() - t0
                 print(f"  [{_lidx+1:2d}/{n_tot_layers}] blk.{_il:2d} UP+DOWN GPU mode={args.mode} "
-                      f"(unif={n_unif}/{NE}, {dt:.1f}s)", flush=True)
+                      f"(rare<{args.min_samples}={n_unif}/{NE}, {dt:.1f}s)", flush=True)
             else:
                 # MTP layer: uniform optimal Q3_K on GPU
                 for e in range(NE):
@@ -707,7 +1174,11 @@ def main():
     ap.add_argument("--acts-dir", default="/home/leandro/models/nemochonk-ds4/work/q3plus/acts")
     ap.add_argument("--out", default=None)
     ap.add_argument("--tune", action="store_true")
+    ap.add_argument("--tune-v2", action="store_true")
     ap.add_argument("--self-test-only", action="store_true")
+    ap.add_argument("--patch-gguf", default=None, help="Existing Q3_K GGUF to patch in-place for slots [slot-min..slot-max]")
+    ap.add_argument("--slot-min", type=int, default=0)
+    ap.add_argument("--slot-max", type=int, default=27)
     ap.add_argument("--tune-experts", type=int, default=24)
     ap.add_argument("--threads", type=int, default=10)
     ap.add_argument("--mode", type=int, default=1)
@@ -727,12 +1198,27 @@ def main():
     ap.add_argument("--min-total-tokens", type=int, default=350000)
     ap.add_argument("--min-coverage", type=float, default=0.99)
     ap.add_argument("--allow-incomplete-acts", action="store_true")
+    # v2 parameters (default = exact v1 behavior)
+    ap.add_argument("--up-relu2-jac-w", type=int, default=0)
+    ap.add_argument("--up-nl-sweeps", type=int, default=0)
+    ap.add_argument("--up-nl-max-tok", type=int, default=2048)
+    ap.add_argument("--up-nl-polish-scales", type=int, default=0)
+    ap.add_argument("--up-nl-reg", type=float, default=0.01)
+    ap.add_argument("--layer-prior-tau", type=float, default=0.0)
+    ap.add_argument("--gptaq-min-n", type=int, default=2048)
+    ap.add_argument("--gptaq-c-shrink", type=float, default=0.0)
+    ap.add_argument("--gptaq-damp", type=float, default=0.0)
+    ap.add_argument("--gptaq-n0", type=float, default=0.0)
     args = ap.parse_args()
-    if args.tune or args.self_test_only:
+    if args.tune_v2:
+        run_tune_v2(args)
+    elif args.tune or args.self_test_only:
         run_tune(args)
+    elif args.patch_gguf:
+        run_patch_gguf(args)
     else:
         if not args.out:
-            ap.error("--out is required unless --tune is set")
+            ap.error("--out is required unless --tune/--tune-v2/--patch-gguf is set")
         run_convert(args)
 
 

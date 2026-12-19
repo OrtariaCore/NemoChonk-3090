@@ -138,6 +138,9 @@ static int16_t  g_m5_act_slot[DS4_MAX_LAYER];
 static FILE    *g_m5_act_fp[DS4_MAX_LAYER];
 static uint32_t *g_m5_act_cnt = NULL;
 static uint32_t g_m5_act_n_moe = 0;
+static uint32_t g_m5_act_min_slot = 0;
+static uint32_t g_m5_act_max_slot = 0;
+static uint32_t g_m5_act_stop_il = UINT32_MAX;
 static uint32_t g_m5_act_ne = 0;
 static uint32_t g_m5_act_ld = 0;
 static uint32_t g_m5_act_k = 0;
@@ -156,6 +159,7 @@ static int m5_act_record_chunk(uint32_t slot, const ds4_gpu_tensor *latent,
                                const ds4_gpu_tensor *top_idx, const ds4_gpu_tensor *top_w,
                                uint32_t T) {
     if (!g_m5_act_on || !T || slot >= g_m5_act_n_moe) return 1;
+    if (slot < g_m5_act_min_slot || slot > g_m5_act_max_slot) return 1;
     const uint32_t LD = g_m5_act_ld, K = g_m5_act_k, NE = g_m5_act_ne;
     const size_t stride_u16 = (size_t)LD + 2u * (size_t)K;
     const size_t nbytes = (size_t)T * stride_u16 * sizeof(uint16_t);
@@ -220,13 +224,32 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
         return 1;
     }
     g_m5_act_n_moe = n_moe;
+    g_m5_act_min_slot = 0;
+    g_m5_act_max_slot = n_moe - 1;
+    {
+        const char *emin = getenv("DS4_M5_ACT_MIN_SLOT");
+        const char *emax = getenv("DS4_M5_ACT_MAX_SLOT");
+        if (emin && emin[0]) {
+            int v = atoi(emin);
+            if (v < 0) v = 0;
+            if ((uint32_t)v >= n_moe) v = (int)(n_moe - 1);
+            g_m5_act_min_slot = (uint32_t)v;
+        }
+        if (emax && emax[0]) {
+            int v = atoi(emax);
+            if (v < (int)g_m5_act_min_slot) v = (int)g_m5_act_min_slot;
+            if ((uint32_t)v >= n_moe) v = (int)(n_moe - 1);
+            g_m5_act_max_slot = (uint32_t)v;
+        }
+        g_m5_act_stop_il = moe_il[g_m5_act_max_slot];
+    }
     g_m5_act_ne = NE;
     g_m5_act_ld = LD;
     g_m5_act_k = K;
     g_m5_act_cnt = (uint32_t *)calloc((size_t)n_moe * NE, sizeof(uint32_t));
     if (!g_m5_act_cnt) return 1;
 
-    for (uint32_t k = 0; k < n_moe; k++) {
+    for (uint32_t k = g_m5_act_min_slot; k <= g_m5_act_max_slot; k++) {
         char path[4096];
         snprintf(path, sizeof(path), "%s/layer_%02u.bin", dump_dir, k);
         g_m5_act_fp[k] = fopen(path, "wb");
@@ -242,8 +265,9 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
         fprintf(stderr, "ds4-actcollect: failed to create session\n");
         return 1;
     }
-    fprintf(stderr, "ds4-actcollect: collecting from %s -> %s (moe=%u ne=%u ld=%u k=%u ctx=%d max_tok=%d)\n",
-            dataset_path, dump_dir, n_moe, NE, LD, K, ctx_size, max_tokens);
+    fprintf(stderr, "ds4-actcollect: collecting from %s -> %s (moe=%u slots=%u..%u stop_il=%u ne=%u ld=%u k=%u ctx=%d max_tok=%d)\n",
+            dataset_path, dump_dir, n_moe, g_m5_act_min_slot, g_m5_act_max_slot, g_m5_act_stop_il,
+            NE, LD, K, ctx_size, max_tokens);
 
     const char *max_sec_env = getenv("DS4_IMATRIX_MAX_SECONDS");
     const double max_sec = (max_sec_env && max_sec_env[0]) ? atof(max_sec_env) : 0.0;
@@ -377,8 +401,8 @@ static int m5_collect_acts_cuda(ds4_engine *e, char *dataset, size_t dataset_len
     snprintf(mpath, sizeof(mpath), "%s/meta.txt", dump_dir);
     FILE *mf = fopen(mpath, "w");
     if (mf) {
-        fprintf(mf, "n_moe=%u\nn_expert=%u\nlatent_dim=%u\ntop_k=%u\nprompts=%d\nexpected_prompts=%d\ntokens=%d\nmax_tokens=%d\nstopped_early=%d\n",
-                n_moe, NE, LD, K, prompts_done, expected_prompts, tokens_done, max_tokens, stopped_early);
+        fprintf(mf, "n_moe=%u\nmin_slot=%u\nmax_slot=%u\nn_expert=%u\nlatent_dim=%u\ntop_k=%u\nprompts=%d\nexpected_prompts=%d\ntokens=%d\nmax_tokens=%d\nstopped_early=%d\n",
+                n_moe, g_m5_act_min_slot, g_m5_act_max_slot, NE, LD, K, prompts_done, expected_prompts, tokens_done, max_tokens, stopped_early);
         for (uint32_t k = 0; k < n_moe; k++) {
             fprintf(mf, "layer %u %u\n", k, moe_il[k]);
         }
@@ -421,7 +445,17 @@ r3 = """    if (!e || !dataset_path || !output_path) return 1;
 assert t3 in s, "t3 not found"
 s = s.replace(t3, r3, 1)
 
-# 4d: hook inside m5_graph_forward_tokens_ex_impl right before rmsnorm on routed_acc
+# 4d: early-exit last_moe_il & hook inside m5_graph_forward_tokens_ex_impl
+t4a = """    uint32_t last_moe_il = 0;
+    for (uint32_t i = 0; i < g_ds4_m5.n_blocks; i++) if (ds4_m5_is_moe(i)) last_moe_il = i;"""
+r4a = """    uint32_t last_moe_il = 0;
+    for (uint32_t i = 0; i < g_ds4_m5.n_blocks; i++) if (ds4_m5_is_moe(i)) last_moe_il = i;
+    if (g_m5_act_on && !use_dpos && !seg_mode && g->tp_world <= 1u && g_m5_act_stop_il < last_moe_il) {
+        last_moe_il = g_m5_act_stop_il;
+    }"""
+assert t4a in s, "t4a not found"
+s = s.replace(t4a, r4a, 1)
+
 t4 = """            if (g->tp_world == 2u) {
                 ok = ok && m5_tp_sum_partial(g, g->routed_acc, il, T, LD);
             }
@@ -432,6 +466,7 @@ r4 = """            if (g->tp_world == 2u) {
             if (ok && g_m5_act_on && !use_dpos && !seg_mode && g->tp_world <= 1u &&
                 g_m5_act_slot[il] >= 0) {
                 ok = m5_act_record_chunk((uint32_t)g_m5_act_slot[il], g->latent, g->top_idx, g->top_w, T) != 0;
+                if (ok && il >= g_m5_act_stop_il) break;
             }
             ok = ok && ds4_gpu_m5_rmsnorm_tensor(g->routed_norm, g->routed_acc, m->map, m->size,"""
 assert t4 in s, "t4 not found"
