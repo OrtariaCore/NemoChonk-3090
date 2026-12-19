@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🦣 NemoChonk-3090
+# 🐟 NemoChonk-3090
 
 ### A 95B MoE on one RTX 3090. 100+ tok/s. 256K context. 32 GB of RAM.
 
