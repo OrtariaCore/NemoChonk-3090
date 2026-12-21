@@ -76903,22 +76903,8 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
 
     bool ok = true;
     const bool use_host_embd = g->host_embd != NULL;
-    const bool staged_vision = has_vision_in_chunk && g->host_embd_chunk;
-    if (staged_vision) {
-        /* Keep the same mixed rows for the draft KV pass below. */
-        for (uint32_t i = 0; i < T; i++) {
-            float *dst = g->host_embd_chunk + (size_t)i * E;
-            const float *row = m5_vision_row_at(g->vis_spans, g->vis_span_count, pos0 + i);
-            if (row) memcpy(dst, row, E * sizeof(float));
-            else {
-                const uint64_t tid = tokens[i] >= 0 && (uint64_t)tokens[i] < V ? (uint64_t)tokens[i] : 0u;
-                m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, dst);
-            }
-        }
-        ok = ds4_gpu_tensor_write_async(g->u, 0, g->host_embd_chunk, (uint64_t)T * E * sizeof(float)) != 0;
-        if (ok) ok = ds4_gpu_m5_replicate_wr_tensor(g->R, g->u, T, E, WR) != 0;
-        if (!ok) return false;
-    } else if (has_vision_in_chunk) {
+    const bool staged_vision = has_vision_in_chunk && use_host_embd && g->host_embd_chunk;
+    if (has_vision_in_chunk && !staged_vision) {
         float *R_host = xmalloc((size_t)T * WR * E * sizeof(float));
         for (uint32_t i = 0; i < T; i++) {
             float *dst0 = R_host + (size_t)i * WR * E;
@@ -76934,7 +76920,7 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
         free(R_host);
         if (!ok) return false;
     } else if (use_host_embd) {
-        if (T <= 16u && g->host_embd_stage) {
+        if (T <= 16u && g->host_embd_stage && !staged_vision) {
             const uint64_t rbytes = (uint64_t)T * WR * E * sizeof(float);
             float *R_host = g->host_embd_stage;
             for (uint32_t i = 0; i < T; i++) {
@@ -76948,8 +76934,15 @@ static bool m5_graph_forward_tokens_ex_impl(ds4_m5_gpu_graph *g, const ds4_model
             /* Prefill fast path: dequantize 1x into pinned host_embd_chunk (24 MiB @ T=2048),
              * upload 1x asynchronously at 24 GB/s (1 ms vs 60 ms unpinned 4x), replicate on GPU! */
             for (uint32_t i = 0; i < T; i++) {
-                const uint64_t tid = (tokens[i] >= 0 && (uint64_t)tokens[i] < V) ? (uint64_t)tokens[i] : 0u;
-                m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, g->host_embd_chunk + (size_t)i * E);
+                float *dst = g->host_embd_chunk + (size_t)i * E;
+                /* Keep the same mixed rows for the draft KV pass below. */
+                const float *row = staged_vision
+                    ? m5_vision_row_at(g->vis_spans, g->vis_span_count, pos0 + i) : NULL;
+                if (row) memcpy(dst, row, E * sizeof(float));
+                else {
+                    const uint64_t tid = (tokens[i] >= 0 && (uint64_t)tokens[i] < V) ? (uint64_t)tokens[i] : 0u;
+                    m5_host_embd_dequant_row(g->host_embd, w->token_embd->type, tid, E, dst);
+                }
             }
             ok = ds4_gpu_tensor_write_async(g->u, 0, g->host_embd_chunk, (uint64_t)T * E * sizeof(float)) != 0;
             if (ok) ok = ds4_gpu_m5_replicate_wr_tensor(g->R, g->u, T, E, WR) != 0;
