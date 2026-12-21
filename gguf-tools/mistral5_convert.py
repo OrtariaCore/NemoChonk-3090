@@ -1946,10 +1946,13 @@ def convert_vision_checkpoint(
     if store.has(mkey("pre_mm_projector_norm.weight")):
         plan_v("v.pre_proj_norm.weight", mkey("pre_mm_projector_norm.weight"), QTYPE_F32, (V_D,))
     plan_v("v.patch_merger.weight", mkey("patch_merger.merging_layer.weight"), qtype, (V_D * S * S, V_D))
-    plan_v("v.proj.0.weight", mkey("vision_language_projection.0.weight"), qtype, (V_D, E))
+    _adp = store.has(mkey("vision_language_adapter.w_in.weight"))
+    _p0 = mkey("vision_language_adapter.w_in.weight") if _adp else mkey("vision_language_projection.0.weight")
+    _p2 = mkey("vision_language_adapter.w_out.weight") if _adp else mkey("vision_language_projection.2.weight")
+    plan_v("v.proj.0.weight", _p0, qtype, (V_D, E))
     if store.has(mkey("vision_language_projection.0.bias")):
         plan_v("v.proj.0.bias", mkey("vision_language_projection.0.bias"), QTYPE_F32, (E,))
-    plan_v("v.proj.2.weight", mkey("vision_language_projection.2.weight"), qtype, (E, E))
+    plan_v("v.proj.2.weight", _p2, qtype, (E, E))
     if store.has(mkey("vision_language_projection.2.bias")):
         plan_v("v.proj.2.bias", mkey("vision_language_projection.2.bias"), QTYPE_F32, (E,))
 
