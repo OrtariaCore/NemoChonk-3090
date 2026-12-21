@@ -152,6 +152,32 @@ The server already uses [Mistral’s recommended sampling settings](https://hugg
 
 On five single-page HTML prompts at temperature zero, sending the correct `low` setting raised the number of complete pages rendering in Chromium from 2/5 to 5/5. Total output fell from 148,386 to 88,325 tokens. With the sampling settings above, all five also rendered in one run with seed 191226, using 47,845 tokens. These are small-sample completion checks. Visual quality varies.
 
+### 👁️ Vision (images)
+
+NemoChonk sees images too. The Mistral 5 vision encoder runs on the GPU next to the text model, with all 6,500 expert slots kept, so text speed doesn't change.
+
+```bash
+# Vision encoder (1.7 GB, Q8_0)
+hf download OrtariaCore/NemoChonk-Nano-95B-Q3K-GPTQ-GGUF mistral5-nano-vision-q8_0.gguf --local-dir models/
+
+# Add to the server command (32K context profile)
+DS4_M5_PREFILL_CHUNK=2048 DS4_M5_LONG_CHUNK=2048 DS4_M5_VISION_PIN=1 \
+  ... --vision models/mistral5-nano-vision-q8_0.gguf
+```
+
+Send a PNG or JPEG as a base64 data URL in an `image_url` content item next to your text in `/v1/chat/completions`.
+
+| Image | Encode time on the 3090 |
+|---|---:|
+| 448 px | 0.13 s |
+| 1200 × 630 | 1.1 s |
+| 1024 × 1024 | 1.7 s |
+| 1540 × 1540 (max) | 7.8 s |
+
+Measured with the text model loaded, 24 GiB VRAM + 24 GiB RAM cap. GPU encoder output matches the CPU reference encoder (min cosine 0.99997 over 2,598 vision tokens). Text with vision loaded: 123.5 tok/s generation, 2,564 tok/s prefill. `DS4_M5_VISION_PIN=1` uses ~1.06 GiB of extra host RAM.
+
+Images larger than 1540 px on the longest side are scaled down (Mistral's limit). For very tall screenshots, split the page into columns first, or small text gets lost.
+
 ### 🤖 Lazy mode: let your agent do it
 
 Paste this into Claude Code, Codex, Cursor, OpenCode, Aider or any coding agent:
@@ -209,6 +235,7 @@ Other 24 GB Ampere/Ada cards should work; only the 3090 has been measured.
 - **The 24 GiB RAM limit was enforced with a cgroup on a bigger machine**, not on a physical 32 GB PC. Close your browser tabs.
 - **Reasoning can still consume the output budget.** The model supports low, high and max effort. Even low can take thousands of tokens.
 - Long-context speed depends on answer length: the first tokens after a huge prompt pay for expert loads.
+- **Vision is tested at 32K context.** With a 256K context there is less VRAM headroom for the largest images. Very tall screenshots lose small details.
 
 ---
 
