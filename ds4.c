@@ -51,6 +51,7 @@
 #include "ds4_distributed.h"
 #include "ds4_image.h"
 #include "ds4_engram.h"
+#include "ds4_mistral5_vision.h"
 #include "ds4_tp.h"
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
@@ -46049,8 +46050,6 @@ typedef enum {
     DS4_VISION_MISTRAL5,
 } ds4_vision_kind;
 
-#define DS4_M5_VISION_MAX_LAYERS 64
-
 typedef struct {
     uint32_t dim;
     uint32_t ff_dim;
@@ -46154,6 +46153,7 @@ struct ds4_engine {
     bool mtp_ready;
     bool vision_ready;
     bool vision_map_ready;
+    void *m5_vision_pinned;
     bool share_session_prefill_workspace;
 #ifndef DS4_NO_GPU
     bool shared_prefill_workspace_ready;
@@ -74026,7 +74026,56 @@ static inline float m5_vis_gelu(float x, bool tanh_approx) {
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
+#if !defined(DS4_NO_GPU) && !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
+#define DS4_M5_VIT_CUDA
+static uint64_t m5_vit_cache_size(const ds4_model *vm) {
+    const char *mb = getenv("DS4_M5_VISION_CACHE_MB");
+    const uint64_t available = vm->size - vm->tensor_data_pos;
+    const uint64_t limit = mb ? strtoull(mb, NULL, 10) : DS4_M5_VISION_CACHE_MIB;
+    return limit > (available >> 20) ? available : limit << 20;
+}
+
+static bool m5_vit_offset(uint64_t *off, const ds4_tensor *t, uint64_t in, uint64_t out, int type) {
+    if (!t || t->type != (uint32_t)type || t->ndim != (out ? 2u : 1u) ||
+        t->dim[0] != in || (out && t->dim[1] != out)) return false;
+    *off = t->abs_offset;
+    return true;
+}
+
+static bool m5_vit_cuda_weights(ds4_m5_vit *w, const ds4_mistral5_vision_weights *v) {
+    if (v->dim != 2048 || v->ff_dim != 6144 || v->n_heads != 16 || v->proj_dim != 3072 ||
+        v->patch_size != 14 || v->spatial_merge_size != 2 || v->max_image_size > 1540) return false;
+    w->layers = v->n_layers;
+    w->eps = v->norm_eps;
+    w->theta = v->rope_theta;
+    w->gelu_tanh = v->gelu_tanh;
+    w->pre = w->post = w->bias0 = w->bias2 = UINT64_MAX;
+    if (!m5_vit_offset(&w->patch, v->patch_conv, 588, 2048, DS4_TENSOR_F32) ||
+        !m5_vit_offset(&w->merger, v->patch_merger, 8192, 2048, DS4_TENSOR_Q8_0) ||
+        !m5_vit_offset(&w->proj0, v->proj0_w, 2048, 3072, DS4_TENSOR_Q8_0) ||
+        !m5_vit_offset(&w->proj2, v->proj2_w, 3072, 3072, DS4_TENSOR_Q8_0) ||
+        (v->ln_pre && !m5_vit_offset(&w->pre, v->ln_pre, 2048, 0, DS4_TENSOR_F32)) ||
+        (v->pre_proj_norm && !m5_vit_offset(&w->post, v->pre_proj_norm, 2048, 0, DS4_TENSOR_F32)) ||
+        (v->proj0_b && !m5_vit_offset(&w->bias0, v->proj0_b, 3072, 0, DS4_TENSOR_F32)) ||
+        (v->proj2_b && !m5_vit_offset(&w->bias2, v->proj2_b, 3072, 0, DS4_TENSOR_F32))) return false;
+    for (int i = 0; i < w->layers; i++) {
+        ds4_m5_vit_layer *l = &w->layer[i];
+        if (!m5_vit_offset(&l->attn_norm, v->layer[i].attn_norm, 2048, 0, DS4_TENSOR_F32) ||
+            !m5_vit_offset(&l->ffn_norm, v->layer[i].ffn_norm, 2048, 0, DS4_TENSOR_F32) ||
+            !m5_vit_offset(&l->q, v->layer[i].attn_q, 2048, 2048, DS4_TENSOR_Q8_0) ||
+            !m5_vit_offset(&l->k, v->layer[i].attn_k, 2048, 2048, DS4_TENSOR_Q8_0) ||
+            !m5_vit_offset(&l->v, v->layer[i].attn_v, 2048, 2048, DS4_TENSOR_Q8_0) ||
+            !m5_vit_offset(&l->out, v->layer[i].attn_out, 2048, 2048, DS4_TENSOR_Q8_0) ||
+            !m5_vit_offset(&l->gate, v->layer[i].ffn_gate, 2048, 6144, DS4_TENSOR_Q8_0) ||
+            !m5_vit_offset(&l->up, v->layer[i].ffn_up, 2048, 6144, DS4_TENSOR_Q8_0) ||
+            !m5_vit_offset(&l->down, v->layer[i].ffn_down, 6144, 2048, DS4_TENSOR_Q8_0)) return false;
+    }
+    return true;
+}
+#endif
+
 static int mistral5_vision_encode_image(
+        bool                               gpu,
         const ds4_model                   *vm,
         const ds4_mistral5_vision_weights *vw,
         const ds4_image                   *image,
@@ -74110,6 +74159,29 @@ static int mistral5_vision_encode_image(
         }
     }
     free(chw);
+
+#ifdef DS4_M5_VIT_CUDA
+    ds4_m5_vit weights;
+    if (gpu && !getenv("DS4_M5_VISION_CPU") && m5_vit_cuda_weights(&weights, vw)) {
+        float *result = xmalloc((size_t)Nm * E * sizeof(float));
+        int ok = ds4_gpu_m5_vit_encode(vm->map, &weights, patches, Wp, Hp, result);
+        free(patches);
+        if (!ok) {
+            free(result);
+            if (err && err_cap) snprintf(err, err_cap, "Mistral 5 CUDA vision encoding failed");
+            return 0;
+        }
+        *out_emb = result;
+        *out_tokens = Nm;
+        *out_gw = Wm;
+        *out_gh = Hm;
+        *out_cw = tw;
+        *out_ch = th;
+        return 1;
+    }
+#else
+    (void)gpu;
+#endif
 
     /* 3. patch_conv + ln_pre */
     float *h = xmalloc((size_t)Np * D * sizeof(float));
@@ -82353,11 +82425,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     e->vision_model.size - e->vision_model.tensor_data_pos,
                     e->vision_model.max_tensor_bytes) != 0;
 #else
-            e->vision_map_ready = ds4_gpu_set_aux_model_map_range(
-                    e->vision_model.map,
-                    e->vision_model.size,
-                    e->vision_model.tensor_data_pos,
-                    e->vision_model.size - e->vision_model.tensor_data_pos) != 0;
+            uint64_t vision_bytes = e->vision_model.size - e->vision_model.tensor_data_pos;
+#ifdef DS4_M5_VIT_CUDA
+            if (e->vision_kind == DS4_VISION_MISTRAL5) {
+                /* Leave room for the full expert pool and transient ViT activations. */
+                vision_bytes = m5_vit_cache_size(&e->vision_model);
+            }
+#endif
+            e->vision_map_ready = !vision_bytes || ds4_gpu_set_aux_model_map_range(
+                    e->vision_model.map, e->vision_model.size,
+                    e->vision_model.tensor_data_pos, vision_bytes) != 0;
 #endif
             if (!e->vision_map_ready) {
                 fprintf(stderr,
@@ -83013,11 +83090,18 @@ static int ds4_engine_vision_encode_image(
     if (e->vision_kind == DS4_VISION_MISTRAL5) {
         float *embedding = NULL;
         uint32_t token_count = 0, gw = 0, gh = 0, cw = 0, ch = 0;
-        if (!mistral5_vision_encode_image(&e->vision_model, &e->mistral5_vision_weights,
+        bool gpu = false;
+#ifdef DS4_M5_VIT_CUDA
+        gpu = e->vision_map_ready && e->backend == DS4_BACKEND_CUDA;
+#endif
+        const double start = now_sec();
+        if (!mistral5_vision_encode_image(gpu, &e->vision_model, &e->mistral5_vision_weights,
                                           image, &embedding, &token_count, &gw, &gh, &cw, &ch,
                                           error, error_cap)) {
             return 0;
         }
+        fprintf(stderr, "ds4: Mistral 5 vision %ux%u -> %ux%u, %u tokens in %.3f ms\n",
+                image->width, image->height, cw, ch, token_count, (now_sec() - start) * 1000.0);
         out->data = embedding;
         out->token_count = token_count;
         out->grid_width = gw;
@@ -83509,6 +83593,9 @@ void ds4_engine_close(ds4_engine *e) {
     vocab_free(&e->vocab);
     ds4_threads_shutdown();
     if (e->mtp_model.map) model_close(&e->mtp_model);
+#ifdef DS4_M5_VIT_CUDA
+    if (e->m5_vision_pinned) ds4_gpu_host_unregister(e->m5_vision_pinned);
+#endif
     if (e->vision_model.map) model_close(&e->vision_model);
     model_close(&e->model);
 #ifndef DS4_NO_GPU
@@ -83746,6 +83833,32 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
             return 1;
         }
         s->m5_graph_ready = true;
+#ifdef DS4_M5_VIT_CUDA
+        /* Warm after the RAM expert tier has loaded. Its sequential reads
+         * would otherwise evict the streamed vision weights before request one. */
+        ds4_m5_vit vit;
+        if (e->vision_kind == DS4_VISION_MISTRAL5 && e->backend == DS4_BACKEND_CUDA &&
+            !getenv("DS4_M5_VISION_CPU") && !getenv("DS4_M5_VISION_NO_WARMUP") &&
+            m5_vit_cuda_weights(&vit, &e->mistral5_vision_weights)) {
+            float patches[4 * 588] = {0}, scratch[3072];
+            const double t = now_sec();
+            const char *pin = getenv("DS4_M5_VISION_PIN");
+            if (pin && atoi(pin) && !e->m5_vision_pinned) {
+                const ds4_model *vm = &e->vision_model;
+                uint64_t offset = vm->tensor_data_pos + m5_vit_cache_size(vm);
+                if (offset < vm->size && ds4_gpu_m5_vit_pin(vm->map + offset, vm->size - offset)) {
+                    e->m5_vision_pinned = (void *)(vm->map + offset);
+                    fprintf(stderr, "ds4: Mistral 5 vision pinned %.2f GiB\n", ds4_bytes_to_gib(vm->size - offset));
+                }
+            }
+            if (!ds4_gpu_m5_vit_encode(e->vision_model.map, &vit, patches, 2, 2, scratch)) {
+                fprintf(stderr, "ds4: Mistral 5 CUDA vision warmup failed\n");
+                ds4_session_free(s);
+                return 1;
+            }
+            fprintf(stderr, "ds4: Mistral 5 CUDA vision warmup %.3fs\n", now_sec() - t);
+        }
+#endif
         if (e->tp.active) {
             s->m5_graph.tp_world = 2u;
             s->m5_graph.tp_rank = (uint32_t)e->tp.rank;

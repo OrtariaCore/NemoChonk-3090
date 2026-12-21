@@ -36437,6 +36437,9 @@ extern "C" int ds4_gpu_tp_big_gate_wait(uint64_t seq) {
 #define DS4_GLM53_VISION_STREAM cuda_decode_stream()
 #include "ds4_glm53_vision_gpu.cuh"
 #include "ds4_deepseek4_vision_gpu.cuh"
+#ifndef __HIP_PLATFORM_AMD__
+#include "ds4_mistral5_vision.cuh"
+#endif
 #include "ds4_deepseek41_cuda.cuh"
 #include "ds4_qwen4_cuda.cuh"
 #include "ds4_mistral5_cuda.cuh"
