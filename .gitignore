@@ -21,6 +21,7 @@
 /tests/test_gpu_model_cache
 /tests/test_gpu_xdev
 /tests/test_cuda_mixed_batch
+/tests/test_mistral5_vision
 /tests/test_cuda_session_batch
 /tests/cuda_long_context_smoke
 /tests/test_layer_pack
