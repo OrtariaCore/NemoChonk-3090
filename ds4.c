@@ -46006,6 +46006,9 @@ struct ds4_vocab {
     int sys_end_id;
     int settings_start_id;
     int settings_end_id;
+    int args_id;
+    int available_tools_start_id;
+    int available_tools_end_id;
     bool tiktoken_bpe;
     int tiktoken_bpe_min_id;
     int tiktoken_bpe_max_id;
@@ -47260,6 +47263,9 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->sys_end_id = -1;
     vocab->settings_start_id = -1;
     vocab->settings_end_id = -1;
+    vocab->args_id = -1;
+    vocab->available_tools_start_id = -1;
+    vocab->available_tools_end_id = -1;
     vocab->tiktoken_bpe_min_id = 0;
     vocab->tiktoken_bpe_max_id = vocab->n_vocab;
 
@@ -47291,6 +47297,10 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->tool_call_end_id = -1;
         vocab->tool_response_start_id = vocab_lookup_optional(vocab, "[TOOL_RESULTS]");
         vocab->tool_response_end_id = vocab_lookup_optional(vocab, "[/TOOL_RESULTS]");
+        /* Tool protocol markers used by the server renderer (V13+ format). */
+        vocab->args_id = vocab_lookup_optional(vocab, "[ARGS]");
+        vocab->available_tools_start_id = vocab_lookup_optional(vocab, "[AVAILABLE_TOOLS]");
+        vocab->available_tools_end_id = vocab_lookup_optional(vocab, "[/AVAILABLE_TOOLS]");
         vocab->arg_key_start_id = -1;
         vocab->arg_key_end_id = -1;
         vocab->arg_value_start_id = -1;
@@ -47619,6 +47629,9 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"[TOOL_CALLS]",           ds4_model_is_mistral5() ? vocab->tool_call_start_id : -1},
         {"[TOOL_RESULTS]",         ds4_model_is_mistral5() ? vocab->tool_response_start_id : -1},
         {"[/TOOL_RESULTS]",        ds4_model_is_mistral5() ? vocab->tool_response_end_id : -1},
+        {"[ARGS]",                 ds4_model_is_mistral5() ? vocab->args_id : -1},
+        {"[AVAILABLE_TOOLS]",      ds4_model_is_mistral5() ? vocab->available_tools_start_id : -1},
+        {"[/AVAILABLE_TOOLS]",     ds4_model_is_mistral5() ? vocab->available_tools_end_id : -1},
     };
 
     for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {
