@@ -47646,6 +47646,18 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
     return false;
 }
 
+/* True when p spells a control marker of this model family, whatever the
+ * loaded vocabulary maps it to.  Callers use it to tell where rendered text
+ * would be read as control by ds4_tokenize_rendered_chat(). */
+bool ds4_rendered_chat_marker_at(const char *p, size_t *len) {
+    static const ds4_vocab every_id_set;
+    int token = -1;
+    size_t n = 0;
+    if (!p || !special_token_at(&every_id_set, p, &token, &n)) return false;
+    if (len) *len = n;
+    return true;
+}
+
 static void tokenize_span(const ds4_vocab *vocab, const char *p, size_t n, token_vec *out) {
     if (!n) return;
     char *tmp = xmalloc(n + 1);
